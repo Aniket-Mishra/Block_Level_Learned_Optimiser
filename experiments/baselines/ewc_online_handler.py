@@ -1,6 +1,6 @@
 """Online EWC baseline handler.
 
-A single running diagonal Fisher (EMA controlled by gamma) and one parameter
+A single running diagonal Fisher (discounted by gamma) and one parameter
 snapshot, so memory does not grow with the number of tasks.
 
 Reference:
@@ -33,56 +33,18 @@ from baselines.baseline_handler import (
     resolve_training_layers,
     make_adam_optimizer,
     compute_equivalent_epochs,
+    compute_fisher,
     build_results_row,
 )
 
 
-def compute_fisher(model, train_ds, device, batch_size, method_param_names):
-    """Diagonal Fisher over method_param_names, accumulating squared
-    gradients across the dataset."""
-    model.eval()
-    fisher = {}
-    for name, param in model.named_parameters():
-        if name in method_param_names:
-            fisher[name] = torch.zeros_like(param)
-
-    criterion = nn.CrossEntropyLoss()
-    loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=False,
-        num_workers=0, pin_memory=True,
-    )
-    n_samples = 0
-    for x, y in loader:
-        x, y = x.to(device), y.to(device)
-        model.zero_grad()
-        logits = model(x)
-        loss = criterion(logits, y)
-        loss.backward()
-
-        for name, param in model.named_parameters():
-            if name in fisher and param.grad is not None:
-                fisher[name] += param.grad.data.pow(2) * x.size(0)
-        n_samples += x.size(0)
-
-    for name in fisher:
-        fisher[name] /= max(n_samples, 1)
-
-    model.train()
-    return fisher
-
-
 def update_online_fisher(old_fisher, new_fisher, gamma):
-    """F_online = gamma * F_old + (1 - gamma) * F_new; the first task uses
-    the new Fisher directly."""
-    if old_fisher is None:
-        return {k: v.clone() for k, v in new_fisher.items()}
-    merged = {}
-    for name in new_fisher:
-        if name in old_fisher:
-            merged[name] = gamma * old_fisher[name] + (1 - gamma) * new_fisher[name]
-        else:
-            merged[name] = new_fisher[name].clone()
-    return merged
+    """Discount previous precision and add the current task's Fisher (Eq. 9)."""
+    return {
+        name: gamma * old_fisher[name] + value
+        if old_fisher is not None and name in old_fisher else value.clone()
+        for name, value in new_fisher.items()
+    }
 
 
 def ewc_penalty(model, fisher, saved_params, method_param_names):

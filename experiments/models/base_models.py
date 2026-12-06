@@ -5,6 +5,17 @@ import torchvision.models as tv_models
 from utils import _name_matches_any_token
 
 
+def _classify(head, features, task_idx):
+    if not isinstance(head, nn.ModuleList):
+        return head(features)
+    if not torch.is_tensor(task_idx) or task_idx.ndim == 0:
+        return head[task_idx](features)
+    # Replay batches can contain examples from multiple tasks.
+    logits = torch.stack([classifier(features) for classifier in head], dim=1)
+    batch = torch.arange(features.size(0), device=features.device)
+    return logits[batch, task_idx]
+
+
 def get_all_param_owning_modules(model):
     """All non-root modules that own at least one direct parameter."""
     result = []
@@ -140,8 +151,7 @@ class ConvNet(nn.Module):
             x = self.bn1(x)
         x = self.maxpool(self.act(x))
         x = self.flat(x)
-        out = self.last(x) if self.n_heads is None else self.last[task_idx](x)
-        return out
+        return _classify(self.last, x, task_idx)
 
 
 class ThreeConvNetSimple(nn.Module):
@@ -210,8 +220,7 @@ class ThreeConvNetSimple(nn.Module):
             x = self.bn3(x)
         x = self.maxpool(self.act(x))
         x = self.flat(x)
-        out = self.last(x) if self.n_heads is None else self.last[task_idx](x)
-        return out
+        return _classify(self.last, x, task_idx)
 
 
 class ResNet18(nn.Module):
@@ -257,8 +266,7 @@ class ResNet18(nn.Module):
         x = self.layer4(x)
         x = self.avgpool(x)
         x = self.flat(x)
-        out = self.last(x) if self.n_heads is None else self.last[task_idx](x)
-        return out
+        return _classify(self.last, x, task_idx)
 
 
 class ViTSmall(nn.Module):
@@ -306,5 +314,4 @@ class ViTSmall(nn.Module):
         x = torch.cat([cls, x], dim=1) + self.pos_embed
         x = self.encoder(x)
         x = self.norm(x[:, 0])
-        out = self.last(x) if self.n_heads is None else self.last[task_idx](x)
-        return out
+        return _classify(self.last, x, task_idx)

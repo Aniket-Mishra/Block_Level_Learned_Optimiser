@@ -42,7 +42,7 @@ def combined_dir_of(output_dir):
 
 def _run_filename(dataset, method, point_id, seed, steps):
     safe_point = point_id.replace(";", "__").replace("=", "-")
-    return f"run_{dataset}_{method}_seed{seed}_steps{steps}_{safe_point}.csv"
+    return f"run_validation_{dataset}_{method}_seed{seed}_steps{steps}_{safe_point}.csv"
 
 
 def build_specs(datasets, method_filter, seeds):
@@ -68,6 +68,7 @@ def _job_from_spec(dataset, method, point, seed, base_config, output_dir):
     config["seed"] = seed
     config["training_layers"] = FULL_NETWORK
     config["output_dir"] = output_dir
+    config["evaluation_split"] = "validation"
     config["training_layers_name"] = "full_network"
     config["optimal_baseline_grid_id"] = grid_id(point)
     return SimpleNamespace(**config)
@@ -148,7 +149,7 @@ def run_pending(specs, output_dir, max_workers):
 def combine_runs(output_dir):
     """Concatenates every per-run CSV into one timestamped combined CSV."""
     runs_dir = runs_dir_of(output_dir)
-    run_files = sorted(glob.glob(os.path.join(runs_dir, "run_*.csv")))
+    run_files = sorted(glob.glob(os.path.join(runs_dir, "run_validation_*.csv")))
     if not run_files:
         print(f"No per-run files in {runs_dir}; nothing to combine.")
         return None

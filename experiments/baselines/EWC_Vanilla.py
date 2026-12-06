@@ -35,41 +35,9 @@ from baselines.baseline_handler import (
     resolve_training_layers,
     make_adam_optimizer,
     compute_equivalent_epochs,
+    compute_fisher,
     build_results_row,
 )
-
-
-def compute_fisher(model, train_ds, device, batch_size, method_param_names):
-    model.eval()
-    fisher = {
-        name: torch.zeros_like(param)
-        for name, param in model.named_parameters()
-        if name in method_param_names
-    }
-
-    criterion = nn.CrossEntropyLoss()
-    loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=False,
-        num_workers=0, pin_memory=True,
-    )
-    n_samples = 0
-    for x, y in loader:
-        x, y = x.to(device), y.to(device)
-        model.zero_grad()
-        logits = model(x)
-        loss = criterion(logits, y)
-        loss.backward()
-
-        for name, param in model.named_parameters():
-            if name in fisher and param.grad is not None:
-                fisher[name] += param.grad.data.pow(2) * x.size(0)
-        n_samples += x.size(0)
-
-    for name in fisher:
-        fisher[name] /= max(n_samples, 1)
-
-    model.train()
-    return fisher
 
 
 def ewc_penalty(model, ewc_tasks, method_param_names):

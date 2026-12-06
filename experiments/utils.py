@@ -168,14 +168,11 @@ def compute_bwt(tasks_accuracies):
 
 def compute_fwt(future_tasks_acc):
     """Mean accuracy on unseen tasks over all future (task, time) pairs."""
-    total, n = 0.0, 0.0
-    n_tasks = infer_n_tasks_from_previous(future_tasks_acc)
-    for T in future_tasks_acc:
-        for i in range(T, n_tasks):
-            if i in future_tasks_acc[T]:
-                total += future_tasks_acc[T][i]
-                n += 1
-    return total / n if n > 0 else 0.0
+    values = [
+        value for time, row in future_tasks_acc.items()
+        for task, value in row.items() if task > time
+    ]
+    return sum(values) / len(values) if values else 0.0
 
 
 def bootstrap_ci(values, n_resamples=1000, confidence_level=0.95, seed=0):
@@ -233,7 +230,10 @@ def compute_all_metrics(
     )
     peak_acc_per_task = compute_peak_acc_per_task(previous_tasks_acc, n_tasks)
     bwt_per_task = compute_bwt_per_task(previous_tasks_acc, n_tasks)
-    fa_per_task = compute_forward_accuracy_per_task(future_tasks_acc, n_tasks)
+    fa_per_task = (
+        compute_forward_accuracy_per_task(future_tasks_acc, n_tasks)
+        if future_tasks_acc else {}
+    )
     forgetting_mean, forgetting_per_task = compute_forgetting(
         previous_tasks_acc, n_tasks
     )
@@ -249,7 +249,7 @@ def compute_all_metrics(
     fwt_over_time_sample = [
         future_tasks_acc[T][i]
         for T in future_tasks_acc
-        for i in range(T, n_tasks)
+        for i in range(T + 1, n_tasks)
         if i in future_tasks_acc[T]
     ]
 
@@ -272,6 +272,12 @@ def compute_all_metrics(
     }
     ci_columns = {}
     for name, sample in ci_samples.items():
+        if not sample and name in {
+            "forward_accuracy_mean", "mean_future_accuracy_over_time",
+        }:
+            for suffix in ("ci_low", "ci_high", "std_err"):
+                ci_columns[f"{name}_{suffix}"] = None
+            continue
         ci = bootstrap_ci(
             sample, bootstrap_resamples, bootstrap_confidence, bootstrap_seed
         )
@@ -302,13 +308,14 @@ def compute_all_metrics(
         "average_accuracy_final": round(average_accuracy_final, 4),
         "learning_accuracy_mean": round(learning_accuracy_mean, 4),
         "BWT_final_mean": round(bwt_final_mean, 4),
-        "forward_accuracy_mean": round(forward_accuracy_mean, 4),
+        "forward_accuracy_mean": round(forward_accuracy_mean, 4)
+        if fa_vals_no_task0 else None,
         "forgetting_mean": round(forgetting_mean, 4),
         "retention_mean": round(1.0 - forgetting_mean, 4),
         "bwt_avg_over_time": round(compute_bwt(previous_tasks_acc), 4),
         "mean_future_accuracy_over_time": round(
             compute_fwt(future_tasks_acc), 4
-        ),
+        ) if fwt_over_time_sample else None,
         "total_time": round(float(total_time), 2)
         if total_time is not None
         else None,

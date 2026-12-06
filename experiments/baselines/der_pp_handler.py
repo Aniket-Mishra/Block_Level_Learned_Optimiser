@@ -28,6 +28,7 @@ from models import base_models
 from profiler import Profiler
 from baselines.baseline_handler import (
     load_split_datasets,
+    base_dataset_name,
     evaluate_on_tasks,
     evaluate_future_tasks,
     apply_pred_strategy,
@@ -97,11 +98,10 @@ def train_one_epoch(model, train_ds, optimizer, adam_optimizer, criterion,
         loss = criterion(logits, y)
 
         if len(buffer) > 0:
-            buf_x, buf_y, buf_logits = buffer.sample(batch_size)
-
-            buf_out = model(buf_x)
-            loss_mse = F.mse_loss(buf_out, buf_logits)
-            loss_ce = criterion(buf_out, buf_y)
+            buf_x, _, buf_logits = buffer.sample(batch_size)
+            label_x, label_y, _ = buffer.sample(batch_size)
+            loss_mse = F.mse_loss(model(buf_x), buf_logits)
+            loss_ce = criterion(model(label_x), label_y)
             loss = loss + alpha * loss_mse + beta * loss_ce
 
         loss.backward()
@@ -123,12 +123,14 @@ def handler(args):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_datasets, test_datasets, task_labels, n_tasks = (
-        load_split_datasets(config)
+    class_il = config.get("class_il", True) and base_dataset_name(config) != "rotatedmnist"
+    train_datasets, test_datasets, _, n_tasks = load_split_datasets(
+        {**config, "class_il": class_il}
     )
 
     model = base_models.__dict__[config["model_class"]](
-        config, n_heads=None, n_classes=config["n"]
+        config, n_heads=None,
+        n_classes=config["num_labels"] if class_il else config["n"],
     ).to(device)
     train_scope, scope_tokens = apply_pred_strategy(model, config)
 
@@ -207,6 +209,7 @@ def handler(args):
             "der_alpha": alpha,
             "der_beta": beta,
             "mem_size": mem_size,
+            "class_il": class_il,
             "n_tasks": n_tasks,
         }
     )

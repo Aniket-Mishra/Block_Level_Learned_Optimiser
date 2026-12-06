@@ -229,11 +229,6 @@ class PROPOSED:
         test_accuracy = []
         for step in range(self.config_params['test_steps']):
             optimizer.zero_grad()
-            predictions = utils.func_call(cmodel, None, batch.x_qr)
-            loss = self.criterion(predictions, batch.y_qr)
-            acc = utils.accuracy(predictions, batch.y_qr)
-            test_accuracy.append(acc)
-            test_loss.append(loss.item())
 
             # Adapt the models using training data
             output_task, updated_model_params, weights_info = self.get_updated_params(theta, batch, c=None, model=cmodel, transformer_model=ctransformer_model, device=device)
@@ -245,6 +240,11 @@ class PROPOSED:
 
             loss.backward()
             optimizer.step()
+
+            with torch.no_grad():
+                predictions = utils.func_call(cmodel, None, batch.x_qr)
+                test_accuracy.append(utils.accuracy(predictions, batch.y_qr))
+                test_loss.append(self.criterion(predictions, batch.y_qr).item())
 
         if print_output:
             print('\nEvaluation: Final loss: {:.4f}, Final accuracy: {:.3f}%\n'.format(

@@ -33,6 +33,8 @@ class CustomLRScheduler(lr_scheduler._LRScheduler):
     def __init__(self, optimizer, config_params, task_id):
         self.warmup_steps = config_params["warmup_steps"]
         self.total_steps = config_params["steps"]
+        if task_id == 0:
+            self.total_steps += self.warmup_steps
         self.lr_init = config_params["lr"]
         self.task_id = task_id
         super().__init__(optimizer)
@@ -90,16 +92,12 @@ def l2_regularization(dict_parameters):
 def select_top_k(importance_scores, K):
     new_importance_scores = importance_scores.copy()
     for name, scores in importance_scores.items():
-        flattened_scores = torch.cat([i.view(-1) for i in scores])
-        sorted_scores, _ = torch.sort(flattened_scores, descending=True)
-
-        threshold_index = int(len(sorted_scores) * K)
-        threshold_value = sorted_scores[threshold_index]
-
-        mask = flattened_scores >= threshold_value
-        mask = mask.view(scores.shape)
-
-        new_importance_scores[name] = scores * mask
+        flattened_scores = scores.flatten()
+        count = int(flattened_scores.numel() * K)
+        values, indices = flattened_scores.topk(count)
+        selected = torch.zeros_like(flattened_scores)
+        selected[indices] = values
+        new_importance_scores[name] = selected.view_as(scores)
     return new_importance_scores
 
 

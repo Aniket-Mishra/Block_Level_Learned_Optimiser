@@ -22,7 +22,7 @@ GROUP_KEYS = ["dataset", "method", "grid_id"]
 
 
 def load_runs(output_dir):
-    run_files = glob.glob(os.path.join(output_dir, "runs", "run_*.csv"))
+    run_files = glob.glob(os.path.join(output_dir, "runs", "run_validation_*.csv"))
     if not run_files:
         return pd.DataFrame()
     return pd.concat([pd.read_csv(path) for path in run_files], ignore_index=True)
@@ -57,7 +57,7 @@ def main():
 
     runs = load_runs(arguments.output_dir)
     if runs.empty:
-        print(f"No per-run files under {arguments.output_dir}/runs. "
+        print(f"No validation runs under {arguments.output_dir}/runs. "
               "Run run_sweep.py first.")
         return
 

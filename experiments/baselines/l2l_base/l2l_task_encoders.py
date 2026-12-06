@@ -50,7 +50,9 @@ class TaskEncoderMNIST(torch.nn.Module):
         self.config_params = config_params
 
         pretrained_task_encoder = PretrainedTaskEncoder()
-        pretrained_task_encoder.load_state_dict(torch.load(pretrained_model_path))
+        pretrained_task_encoder.load_state_dict(
+            torch.load(pretrained_model_path, map_location="cpu", weights_only=True)
+        )
 
         self.pretrained_task_encoder = nn.Sequential(*list(pretrained_task_encoder.children())[:-1])
         # Freeze the parameters of the pretrained encoder

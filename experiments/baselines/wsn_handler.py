@@ -1,9 +1,8 @@
 """WSN (Winning SubNetworks) baseline handler.
 
-Reimplemented around the shared base models and data pipeline instead of
-WSN's custom Subnet layers. Each task selects its top-c% weights by magnitude
-as a binary mask; gradients for weights locked by any prior mask are zeroed,
-and test time applies the task mask, giving the forget-free property.
+Uses the shared benchmark backbones. Trainable scores select a binary
+mask on every forward pass, and previously selected weights stay fixed.
+Evaluation uses the saved mask and buffers for each learned task.
 
 Reference:
     Kang et al., ICML 2022. https://github.com/ihaeyong/WSN
@@ -28,23 +27,21 @@ from models import base_models
 from profiler import Profiler
 from baselines.baseline_handler import (
     load_split_datasets,
-    apply_pred_strategy,
     build_results_row,
 )
 
 
-def compute_task_mask(model, sparsity):
-    """Top-c% weights by absolute magnitude per parameter tensor, as
-    {param_name: bool_tensor}. sparsity is the fraction kept."""
-    mask = {}
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        flat = param.data.abs().flatten()
-        k = max(1, int(len(flat) * sparsity))
-        threshold = flat.topk(k).values[-1]
-        mask[name] = (param.data.abs() >= threshold)
-    return mask
+@torch.no_grad()
+def compute_task_mask(scores, sparsity):
+    """Select exactly the top fraction of the learned scores per tensor."""
+    masks = {}
+    for name, score in scores.items():
+        flat = score.flatten()
+        k = max(1, int(flat.numel() * sparsity))
+        mask = torch.zeros_like(flat, dtype=torch.bool)
+        mask[flat.topk(k).indices] = True
+        masks[name] = mask.view_as(score)
+    return masks
 
 
 def consolidate_masks(prior_mask, new_mask):
@@ -70,7 +67,7 @@ def zero_consolidated_grads(model, consolidated_mask):
 
 
 def train_one_epoch(model, train_ds, optimizer, criterion, device,
-                    batch_size, consolidated_mask):
+                    batch_size, scores, sparsity, consolidated_mask, task_idx):
     model.train()
     loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
@@ -79,76 +76,41 @@ def train_one_epoch(model, train_ds, optimizer, criterion, device,
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         optimizer.zero_grad()
-        logits = model(x)
+        mask = compute_task_mask(scores, sparsity)
+        weights = dict(model.named_parameters())
+        masked_weights = {
+            name: weights[name] * (active + (scores[name] - scores[name].detach()))
+            for name, active in mask.items()
+        }
+        logits = torch.func.functional_call(model, masked_weights, (x, task_idx))
         loss = criterion(logits, y)
         loss.backward()
         zero_consolidated_grads(model, consolidated_mask)
         optimizer.step()
 
 
-def evaluate_with_mask(model, test_ds, task_mask, device, batch_size):
-    """Evaluates with only the task's subnetwork active: weights outside the
-    mask are zeroed for the forward passes, then restored."""
+@torch.no_grad()
+def evaluate_wsn_on_tasks(model, test_datasets, per_task_masks, task_buffers,
+                          up_to_task, device, batch_size):
     model.eval()
-    originals = {}
-    if task_mask is not None:
-        for name, param in model.named_parameters():
-            if name in task_mask:
-                originals[name] = param.data.clone()
-                param.data *= task_mask[name].float()
-
-    loader = DataLoader(
-        test_ds, batch_size=batch_size, shuffle=False,
-        num_workers=0, pin_memory=True,
-    )
-    correct, total = 0, 0
-    with torch.no_grad():
+    weights = dict(model.named_parameters())
+    results = {}
+    for task_idx in range(up_to_task + 1):
+        masked_weights = {
+            name: weights[name] * mask
+            for name, mask in per_task_masks[task_idx].items()
+        }
+        loader = DataLoader(test_datasets[task_idx], batch_size=batch_size)
+        correct, total = 0, 0
         for x, y in loader:
             x, y = x.to(device), y.to(device)
-            logits = model(x)
-            preds = logits.argmax(dim=1)
-            correct += (preds == y).sum().item()
+            logits = torch.func.functional_call(
+                model, (masked_weights, task_buffers[task_idx]), (x, task_idx)
+            )
+            correct += (logits.argmax(dim=1) == y).sum().item()
             total += y.size(0)
-
-    params_by_name = dict(model.named_parameters())
-    for name, data in originals.items():
-        params_by_name[name].data.copy_(data)
-
+        results[task_idx] = round(correct / total, 4) if total else 0.0
     model.train()
-    return correct, total
-
-
-def evaluate_wsn_on_tasks(model, test_datasets, per_task_masks,
-                          up_to_task, device, batch_size):
-    results = {}
-    for t in range(up_to_task + 1):
-        mask_t = per_task_masks.get(t)
-        correct, total = evaluate_with_mask(
-            model, test_datasets[t], mask_t, device, batch_size
-        )
-        results[t] = round(correct / total, 4) if total > 0 else 0.0
-    return results
-
-
-def evaluate_wsn_future_tasks(model, test_datasets, current_task,
-                              n_tasks, device, batch_size):
-    """Future tasks have no mask yet, so the full model is evaluated: the
-    forward-transfer measurement on unseen tasks."""
-    results = {}
-    for t in range(current_task + 1, n_tasks):
-        loader = DataLoader(
-            test_datasets[t], batch_size=batch_size, shuffle=False,
-            num_workers=0, pin_memory=True,
-        )
-        correct, total = 0, 0
-        with torch.no_grad():
-            for x, y in loader:
-                x, y = x.to(device), y.to(device)
-                logits = model(x)
-                preds = logits.argmax(dim=1)
-                correct += (preds == y).sum().item()
-                total += y.size(0)
-        results[t] = round(correct / total, 4) if total > 0 else 0.0
     return results
 
 
@@ -168,23 +130,25 @@ def handler(args):
     )
 
     model = base_models.__dict__[config["model_class"]](
-        config, n_heads=None, n_classes=config["n"]
+        config, n_heads=n_tasks, n_classes=config["n"]
     ).to(device)
-    train_scope, scope_tokens = apply_pred_strategy(model, config)
+    train_scope = utils.summarize_train_scope(model)
 
     criterion = nn.CrossEntropyLoss()
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.Adam(
-        trainable_params, lr=config.get("baseline_lr", config.get("lr", 1e-3))
-    )
+    weights = {n: p for n, p in model.named_parameters() if p.requires_grad}
+    scores = {
+        n: nn.Parameter(torch.rand_like(p))
+        for n, p in weights.items() if not n.startswith("last.")
+    }
+    lr = config.get("baseline_lr", 1e-3)
     sparsity = config["sparsity"]
 
     base_params = sum(p.numel() for p in model.parameters())
 
     consolidated_mask = None
     per_task_masks = {}
+    task_buffers = {}
     previous_tasks_acc = {}
-    future_tasks_acc = {}
     task_times = {}
     task_profiles = {}
     start_time = time.time()
@@ -193,6 +157,8 @@ def handler(args):
     base_epochs = config["train_epochs"]
 
     for task_idx in range(n_tasks):
+        # A fresh optimizer keeps momentum from moving newly locked weights.
+        optimizer = torch.optim.Adam([*weights.values(), *scores.values()], lr=lr)
         epochs_this_task = (
             base_epochs + warmup_epochs if task_idx == 0 else base_epochs
         )
@@ -204,10 +170,13 @@ def handler(args):
                 train_one_epoch(
                     model, train_datasets[task_idx], optimizer,
                     criterion, device, config["train_mb_size"],
-                    consolidated_mask,
+                    scores, sparsity, consolidated_mask, task_idx,
                 )
-            task_mask = compute_task_mask(model, sparsity)
+            task_mask = compute_task_mask(scores, sparsity)
             per_task_masks[task_idx] = task_mask
+            task_buffers[task_idx] = {
+                name: buf.detach().clone() for name, buf in model.named_buffers()
+            }
             consolidated_mask = consolidate_masks(
                 consolidated_mask, task_mask
             )
@@ -215,15 +184,9 @@ def handler(args):
         task_profiles[task_idx] = p.result.summary()
 
         previous_tasks_acc[task_idx] = evaluate_wsn_on_tasks(
-            model, test_datasets, per_task_masks, task_idx, device,
+            model, test_datasets, per_task_masks, task_buffers, task_idx, device,
             batch_size=config["eval_mb_size"],
         )
-
-        if task_idx + 1 < n_tasks:
-            future_tasks_acc[task_idx] = evaluate_wsn_future_tasks(
-                model, test_datasets, task_idx, n_tasks, device,
-                batch_size=config["eval_mb_size"],
-            )
 
         task_times[task_idx] = round(time.time() - task_start, 2)
 
@@ -231,7 +194,7 @@ def handler(args):
 
     metrics = utils.compute_all_metrics(
         previous_tasks_acc=previous_tasks_acc,
-        future_tasks_acc=future_tasks_acc,
+        future_tasks_acc={},
         task_times=task_times,
         n_tasks=n_tasks,
         total_time=total_time,
@@ -247,6 +210,9 @@ def handler(args):
         config, "wsn", metrics, train_scope, task_profiles,
         base_params, extra={
             "sparsity": sparsity,
+            "lr": lr,
+            "evaluation_protocol": "task_incremental",
+            "wsn_score_params": sum(p.numel() for p in scores.values()),
             "n_tasks": n_tasks,
         }
     )

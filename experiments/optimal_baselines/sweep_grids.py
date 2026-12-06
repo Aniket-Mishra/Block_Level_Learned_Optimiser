@@ -39,7 +39,7 @@ def _is_mnist(dataset):
     return "mnist" in dataset
 
 
-# Published Adam learning rate per method. lamaml builds its own inner-SGD plus meta-Adam
+# Learning rates for the local benchmark. La-MAML updates its own rates.
 LEARNING_RATE_BY_METHOD = {
     "ewc_vanilla": 1e-3,  # reg/replay map to ~1e-3 under Adam
     "der_pp": 1e-3,

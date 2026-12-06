@@ -1,3 +1,4 @@
+import copy
 import math
 import sys
 from pathlib import Path
@@ -5,7 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
-from torch.utils.data import DataLoader
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils.data import DataLoader, Subset
 
 import dataset
 import utils
@@ -14,6 +16,35 @@ from models.base_models import resolve_training_layer_tokens
 
 def base_dataset_name(config):
     return config.get("base_dataset") or config["dataset"]
+
+
+def with_image_transform(task_data, transform):
+    if isinstance(task_data, Subset):
+        source = with_image_transform(task_data.dataset, transform)
+        return Subset(source, task_data.indices)
+    transformed = copy.copy(task_data)
+    transformed.transform = transform
+    return transformed
+
+
+def _validation_splits(train_datasets, seed):
+    """Reserve training examples by class, using the same split across rotations."""
+    train, validation = [], []
+    for task_ds in train_datasets:
+        generator = torch.Generator().manual_seed(seed)
+        labels = torch.as_tensor(task_ds.targets)
+        fit_indices, eval_indices = [], []
+        for label in labels.unique():
+            indices = (labels == label).nonzero(as_tuple=True)[0]
+            if len(indices) < 2:
+                raise ValueError(f"Validation needs two or more samples of class {label.item()}")
+            indices = indices[torch.randperm(len(indices), generator=generator)]
+            count = max(1, len(indices) // 5)
+            fit_indices.extend(indices[count:].tolist())
+            eval_indices.extend(indices[:count].tolist())
+        train.append(Subset(task_ds, fit_indices))
+        validation.append(Subset(task_ds, eval_indices))
+    return train, validation
 
 
 def load_split_datasets(config):
@@ -25,6 +56,8 @@ def load_split_datasets(config):
         train_datasets, test_datasets, task_labels = (
             dataset.rotated_task_construction(n_tasks)
         )
+        if config.get("evaluation_split") == "validation":
+            train_datasets, test_datasets = _validation_splits(train_datasets, config["seed"])
         return train_datasets, test_datasets, task_labels, n_tasks
 
     all_labels = list(range(config["num_labels"]))
@@ -40,6 +73,8 @@ def load_split_datasets(config):
     train_datasets, test_datasets = dataset.split_task_construction(
         base_name, task_labels, class_il=class_il
     )
+    if config.get("evaluation_split") == "validation":
+        train_datasets, test_datasets = _validation_splits(train_datasets, config["seed"])
     return train_datasets, test_datasets, task_labels, n_tasks
 
 
@@ -112,12 +147,49 @@ def make_adam_optimizer(adam_params, config):
     )
 
 
-def evaluate_on_tasks(model, test_datasets, up_to_task, device, batch_size):
+@torch.no_grad()
+def compute_fisher(model, train_ds, device, batch_size, method_param_names):
+    """Estimate the diagonal Fisher from squared per-example score gradients."""
+    was_training = model.training
+    model.eval()
+    params = {
+        name: param.detach() for name, param in model.named_parameters()
+        if name in method_param_names
+    }
+    fisher = {name: torch.zeros_like(param) for name, param in params.items()}
+
+    def log_likelihood(weights, x):
+        logits = torch.func.functional_call(model, weights, (x.unsqueeze(0),))
+        log_probs = logits.log_softmax(dim=-1)
+        label = torch.multinomial(log_probs.detach().exp(), 1)
+        return log_probs.gather(1, label).sum()
+
+    # Bound memory for per-example gradients on the ResNet and ViT.
+    sample_grads = torch.func.vmap(
+        torch.func.grad(log_likelihood), in_dims=(None, 0), randomness="different"
+    )
+    loader = DataLoader(train_ds, batch_size=min(batch_size, 8), shuffle=False)
+    n_samples = 0
+    with sdpa_kernel(SDPBackend.MATH):
+        for x, _ in loader:
+            grads = sample_grads(params, x.to(device))
+            for name, grad in grads.items():
+                fisher[name] += grad.square().sum(dim=0)
+            n_samples += len(x)
+
+    model.train(was_training)
+    return {name: value / max(n_samples, 1) for name, value in fisher.items()}
+
+
+def evaluate_on_tasks(
+    model, test_datasets, up_to_task, device, batch_size, *, task_specific=False
+):
     model.eval()
     results = {}
     for task_idx in range(up_to_task + 1):
         correct, total = _count_correct(
-            model, test_datasets[task_idx], device, batch_size
+            model, test_datasets[task_idx], device, batch_size,
+            task_idx if task_specific else None,
         )
         results[task_idx] = round(correct / total, 4) if total > 0 else 0.0
     model.train()
@@ -138,7 +210,7 @@ def evaluate_future_tasks(
     return results
 
 
-def _count_correct(model, test_ds, device, batch_size):
+def _count_correct(model, test_ds, device, batch_size, task_idx=None):
     loader = DataLoader(
         test_ds, batch_size=batch_size, shuffle=False,
         num_workers=0, pin_memory=True,
@@ -147,7 +219,7 @@ def _count_correct(model, test_ds, device, batch_size):
     with torch.no_grad():
         for x, y in loader:
             x, y = x.to(device), y.to(device)
-            logits = model(x)
+            logits = model(x) if task_idx is None else model(x, task_idx)
             preds = logits.argmax(dim=1)
             correct += (preds == y).sum().item()
             total += y.size(0)
@@ -155,6 +227,8 @@ def _count_correct(model, test_ds, device, batch_size):
 
 
 def steps_to_epochs(total_steps, dataset_size, batch_size):
+    if total_steps == 0:
+        return 0
     batches_per_epoch = max(1, math.ceil(dataset_size / batch_size))
     return max(1, round(total_steps / batches_per_epoch))
 
@@ -237,6 +311,7 @@ def build_results_row(
         "method": method_name,
         "model_class": config["model_class"],
         "seed": config["seed"],
+        "evaluation_split": config.get("evaluation_split", "test"),
         "training_layers": _training_layers_label(config.get("training_layers")),
         "n_tasks": metrics.get("n_tasks"),
         "steps": config.get("steps"),

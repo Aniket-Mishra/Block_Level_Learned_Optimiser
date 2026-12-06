@@ -44,6 +44,7 @@ BASELINE_DEFAULTS = {
         "der_alpha": 0.1,
         "der_beta": 0.5,
         "mem_size": 500,
+        "class_il": True,
     },
     "er_ace": {
         "mem_size": 500,
@@ -51,13 +52,9 @@ BASELINE_DEFAULTS = {
     },
     "l2p": {
         "l2p_pool_size": 10,
-        "l2p_prompt_length": 5,
-        "l2p_top_k": 5,
-        "l2p_pull_weight": 0.5,  # Wang 2022 (was 0.1, too low)
-    },
-    "dytox": {
-        "dytox_tab_heads": 6,
-        "dytox_class_il": False,
+        "l2p_prompt_length": 10,
+        "l2p_top_k": 4,
+        "l2p_pull_weight": 1.0,
     },
     "wsn": {
         # CIFAR default; MNIST/Tiny via dataset overrides. c = fraction kept.
@@ -66,10 +63,10 @@ BASELINE_DEFAULTS = {
     "lamaml": {
         # inner_lr_init: CIFAR/Tiny default; MNIST 0.15 via dataset overrides.
         "inner_lr_init": 0.1,
-        "alpha_lr_lr": 0.3,  # LaMAML paper (was 1e-3, far too low)
-        "mem_size": 200,  # LaMAML paper (was 500)
+        "alpha_lr_lr": 0.3,
+        "mem_size": 200,
         "grad_clip_norm": 2.0,
-        "second_order": True,  # headline result (was False = first-order)
+        "second_order": True,
         "glances": 1,
     },
     # L2L is the base-paper meta-optimizer. Hyperparameters follow the base
@@ -95,8 +92,7 @@ VIT_ONLY_METHODS = {"l2p", "dytox"}
 
 BASELINE_DATASET_OVERRIDES = {
     "ewc_vanilla": {
-        # Fisher here is the sample-mean of squared grads summed over ALL
-        # params (unnormalized), so large backbones need large lambda.
+        # Thesis sweep values. Retune after changing the Fisher estimator.
         "cifar100": {"ewc_lambda": 10000.0},
         "cifar100_resnet": {"ewc_lambda": 10000.0},
         "cifar100_vit": {"ewc_lambda": 10000.0},
@@ -118,6 +114,8 @@ BASELINE_DATASET_OVERRIDES = {
     "lamaml": {
         "splitmnist": {"inner_lr_init": 0.15},
         "rotatedmnist": {"inner_lr_init": 0.15},
+        "tinyimagenet_resnet": {"mem_size": 400},
+        "tinyimagenet_vit": {"mem_size": 400},
     },
 }
 
@@ -154,7 +152,10 @@ def _validate_budget(merged, task_dataset_size, base_epochs, warmup_epochs):
     batch_size = merged.get("train_mb_size", merged.get("batch_size", 32))
     batches_per_epoch = max(1, math.ceil(task_dataset_size / batch_size))
     expected_base = max(1, round(budget["steps"] / batches_per_epoch))
-    expected_warmup = max(1, round(budget["warmup_steps"] / batches_per_epoch))
+    expected_warmup = (
+        max(1, round(budget["warmup_steps"] / batches_per_epoch))
+        if budget["warmup_steps"] else 0
+    )
     if (base_epochs, warmup_epochs) != (expected_base, expected_warmup):
         raise AssertionError(
             f"[budget] {dataset}/{merged['method']}: epochs "

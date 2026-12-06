@@ -2,17 +2,17 @@
 
 Reimplemented around the shared base models and data pipeline. Keeps
 per-parameter learnable learning rates; for each batch it fast-adapts the
-weights, evaluates the adapted weights on the replay buffer, then updates
-both the weights and the learning rates from that meta loss.
+weights, evaluates the adapted weights on current and replay examples, then
+updates the learning rates before applying the weight update.
 
 Reference:
     Gupta et al., NeurIPS 2020. https://arxiv.org/abs/2007.13904
 """
 
-import copy
 import random
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from tqdm import tqdm
@@ -22,52 +22,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.data import DataLoader
 
 import utils
 from models import base_models
 from profiler import Profiler
 from baselines.baseline_handler import (
+    base_dataset_name,
     load_split_datasets,
-    apply_pred_strategy,
+    evaluate_on_tasks,
+    evaluate_future_tasks,
     build_results_row,
 )
 
 
 class EpisodicMemory:
-    """Reservoir-sampled (x, y) buffer: a full buffer replaces entries with
-    probability mem_size / n_seen, keeping a uniform sample over all data
-    seen so far."""
+    """Reservoir of images, labels and task IDs for mixed-task replay."""
 
     def __init__(self, mem_size, device):
         self.mem_size = mem_size
         self.device = device
-        self.buffer_x = []
-        self.buffer_y = []
+        self.samples = []
         self.n_seen = 0
 
-    def push(self, x, y):
-        for i in range(x.size(0)):
+    def push(self, x, y, task_idx):
+        for image, label in zip(x.detach().cpu(), y.detach().cpu()):
             self.n_seen += 1
-            if len(self.buffer_x) < self.mem_size:
-                self.buffer_x.append(x[i].detach().cpu())
-                self.buffer_y.append(y[i].detach().cpu())
+            sample = (image, label, task_idx)
+            if len(self.samples) < self.mem_size:
+                self.samples.append(sample)
             else:
                 idx = random.randint(0, self.n_seen - 1)
                 if idx < self.mem_size:
-                    self.buffer_x[idx] = x[i].detach().cpu()
-                    self.buffer_y[idx] = y[i].detach().cpu()
+                    self.samples[idx] = sample
 
     def sample(self, batch_size):
-        n = min(batch_size, len(self.buffer_x))
-        indices = random.sample(range(len(self.buffer_x)), n)
-        bx = torch.stack([self.buffer_x[i] for i in indices]).to(self.device)
-        by = torch.stack([self.buffer_y[i] for i in indices]).to(self.device)
-        return bx, by
+        x, y, tasks = zip(*random.sample(self.samples, min(batch_size, len(self))))
+        return (
+            torch.stack(x).to(self.device),
+            torch.stack(y).to(self.device),
+            torch.tensor(tasks, device=self.device),
+        )
 
     def __len__(self):
-        return len(self.buffer_x)
+        return len(self.samples)
 
 
 class LaMAMLTrainer:
@@ -80,123 +79,72 @@ class LaMAMLTrainer:
         self.device = device
         self.criterion = nn.CrossEntropyLoss()
 
+        self.weights = {
+            name: p for name, p in model.named_parameters() if p.requires_grad
+        }
         self.alpha_lr = nn.ParameterList([
-            nn.Parameter(
-                torch.full_like(p, config["inner_lr_init"])
-            )
-            for p in model.parameters() if p.requires_grad
+            nn.Parameter(torch.full_like(p, config["inner_lr_init"]))
+            for p in self.weights.values()
         ])
-        self.alpha_lr.to(device)
-
-        self.opt_wt = torch.optim.Adam(
-            [p for p in model.parameters() if p.requires_grad],
-            lr=config.get("meta_lr", config["lr"])
-        )
-        self.opt_lr = torch.optim.Adam(
+        self.opt_lr = torch.optim.SGD(
             self.alpha_lr.parameters(), lr=config["alpha_lr_lr"]
         )
-
         self.memory = EpisodicMemory(config["mem_size"], device)
         self.grad_clip = config["grad_clip_norm"]
 
-    def _trainable_params(self):
-        """Trainable parameters, in the same order as alpha_lr."""
-        return [p for p in self.model.parameters() if p.requires_grad]
-
-    def inner_update(self, x, y, fast_weights):
-        """One fast update: w' = w - relu(alpha) * clamp(grad)."""
-        if fast_weights is None:
-            fast_weights = self._trainable_params()
-
-        # Forward with fast_weights by temporarily swapping param data.
-        originals = []
-        params = self._trainable_params()
-        for p, fw in zip(params, fast_weights):
-            originals.append(p.data.clone())
-            p.data = fw.data if isinstance(fw, nn.Parameter) else fw
-
-        logits = self.model(x)
-        loss = self.criterion(logits, y)
-
+    def inner_update(self, x, y, fast_weights, task_idx):
+        logits = torch.func.functional_call(self.model, fast_weights, (x, task_idx))
         grads = torch.autograd.grad(
-            loss, params,
-            create_graph=self.config["second_order"],
-            retain_graph=self.config["second_order"],
-            allow_unused=True,
+            self.criterion(logits, y), tuple(fast_weights.values()),
+            create_graph=self.config["second_order"], allow_unused=True,
         )
+        return {
+            name: weight - alpha * grad.clamp(-self.grad_clip, self.grad_clip)
+            if grad is not None else weight
+            for (name, weight), alpha, grad in zip(
+                fast_weights.items(), self.alpha_lr, grads
+            )
+        }
 
-        for p, orig in zip(params, originals):
-            p.data = orig
-
-        new_fast_weights = []
-        for i, (fw, g) in enumerate(zip(fast_weights, grads)):
-            if g is None:
-                new_fast_weights.append(fw)
-            else:
-                g = torch.clamp(g, -self.grad_clip, self.grad_clip)
-                new_fast_weights.append(
-                    fw - F.relu(self.alpha_lr[i]) * g
-                )
-        return new_fast_weights
-
-    def meta_loss(self, x, y, fast_weights):
-        """Loss of the adapted weights on (x, y), typically replay data."""
-        params = self._trainable_params()
-        originals = []
-        for p, fw in zip(params, fast_weights):
-            originals.append(p.data.clone())
-            p.data = fw.data if isinstance(fw, nn.Parameter) else fw
-
-        logits = self.model(x)
-        loss = self.criterion(logits, y)
-
-        for p, orig in zip(params, originals):
-            p.data = orig
-
-        return loss
-
-    def observe(self, x, y):
-        """One batch: inner updates on current data, meta update on replay.
-        Returns the meta loss value for logging."""
+    def observe(self, x, y, task_idx):
         self.model.train()
-
         for _ in range(self.config["glances"]):
-            perm = torch.randperm(x.size(0))
-            x, y = x[perm], y[perm]
-
+            perm = torch.randperm(x.size(0), device=x.device)
+            bx, by = x, y
+            tasks = torch.full_like(y, task_idx)
             if len(self.memory) > 0:
-                bx, by = self.memory.sample(x.size(0))
-            else:
-                bx, by = x, y
+                replay_x, replay_y, replay_tasks = self.memory.sample(x.size(0))
+                bx = torch.cat((x, replay_x))
+                by = torch.cat((y, replay_y))
+                tasks = torch.cat((tasks, replay_tasks))
 
-            # Inner updates process samples one at a time.
-            fast_weights = None
-            for i in range(x.size(0)):
-                xi = x[i].unsqueeze(0)
-                yi = y[i].unsqueeze(0)
-                fast_weights = self.inner_update(xi, yi, fast_weights)
+            # Fused attention kernels do not support the second backward pass.
+            attention = sdpa_kernel(SDPBackend.MATH) if self.config["second_order"] else nullcontext()
+            with attention:
+                fast_weights = self.weights
+                for index in perm.tolist():
+                    fast_weights = self.inner_update(
+                        x[index:index + 1], y[index:index + 1], fast_weights, task_idx
+                    )
 
-            meta_loss = self.meta_loss(bx, by, fast_weights)
+                logits = torch.func.functional_call(self.model, fast_weights, (bx, tasks))
+                loss = self.criterion(logits, by)
+                self.model.zero_grad(set_to_none=True)
+                self.opt_lr.zero_grad(set_to_none=True)
+                loss.backward()
 
-            self.opt_wt.zero_grad()
-            self.opt_lr.zero_grad()
-            meta_loss.backward()
-
-            nn.utils.clip_grad_norm_(
-                self.model.parameters(), self.grad_clip
-            )
-            nn.utils.clip_grad_norm_(
-                self.alpha_lr.parameters(), self.grad_clip
-            )
-
+            nn.utils.clip_grad_norm_(self.weights.values(), self.grad_clip)
+            nn.utils.clip_grad_norm_(self.alpha_lr, self.grad_clip)
             self.opt_lr.step()
-            self.opt_wt.step()
+            with torch.no_grad():
+                for weight, alpha in zip(self.weights.values(), self.alpha_lr):
+                    if weight.grad is not None:
+                        weight.sub_(alpha.relu() * weight.grad)
 
-        self.memory.push(x, y)
+        self.memory.push(x, y, task_idx)
+        return loss.item()
 
-        return meta_loss.item()
-
-    def train_on_task(self, train_ds, n_epochs, batch_size):
+    def train_on_task(self, train_ds, task_idx, n_epochs, batch_size):
         loader = DataLoader(
             train_ds, batch_size=batch_size, shuffle=True,
             num_workers=0, pin_memory=True,
@@ -204,78 +152,7 @@ class LaMAMLTrainer:
         for epoch in tqdm(range(n_epochs), desc="  epochs", leave=False):
             for x, y in loader:
                 x, y = x.to(self.device), y.to(self.device)
-                self.observe(x, y)
-
-    def adapt_and_evaluate(self, test_ds, test_steps, batch_size):
-        """Test-time adaptation matching the proposed method's test_steps:
-        deep-copies the model, runs test_steps update steps on shuffled test
-        batches, then evaluates on the full test set. The original model is
-        not modified."""
-        if test_steps <= 0:
-            return self._evaluate_no_adapt(test_ds, batch_size)
-
-        loader = DataLoader(
-            test_ds, batch_size=batch_size, shuffle=True,
-            num_workers=0, pin_memory=True,
-        )
-
-        eval_model = copy.deepcopy(self.model)
-        eval_alpha = copy.deepcopy(self.alpha_lr)
-        eval_model.eval()
-
-        eval_opt = torch.optim.SGD(
-            eval_model.parameters(), lr=self.config.get("meta_lr", self.config["lr"])
-        )
-
-        eval_model.train()
-        steps_done = 0
-        for x, y in loader:
-            if steps_done >= test_steps:
-                break
-            x, y = x.to(self.device), y.to(self.device)
-            eval_opt.zero_grad()
-            logits = eval_model(x)
-            loss = self.criterion(logits, y)
-            loss.backward()
-            nn.utils.clip_grad_norm_(
-                eval_model.parameters(), self.grad_clip
-            )
-            eval_opt.step()
-            steps_done += 1
-
-        eval_model.eval()
-        correct, total = 0, 0
-        eval_loader = DataLoader(
-            test_ds, batch_size=batch_size, shuffle=False,
-            num_workers=0, pin_memory=True,
-        )
-        with torch.no_grad():
-            for x, y in eval_loader:
-                x, y = x.to(self.device), y.to(self.device)
-                logits = eval_model(x)
-                preds = logits.argmax(dim=1)
-                correct += (preds == y).sum().item()
-                total += y.size(0)
-
-        del eval_model, eval_alpha, eval_opt
-        return correct / total if total > 0 else 0.0
-
-    def _evaluate_no_adapt(self, test_ds, batch_size):
-        self.model.eval()
-        loader = DataLoader(
-            test_ds, batch_size=batch_size, shuffle=False,
-            num_workers=0, pin_memory=True,
-        )
-        correct, total = 0, 0
-        with torch.no_grad():
-            for x, y in loader:
-                x, y = x.to(self.device), y.to(self.device)
-                logits = self.model(x)
-                preds = logits.argmax(dim=1)
-                correct += (preds == y).sum().item()
-                total += y.size(0)
-        self.model.train()
-        return correct / total if total > 0 else 0.0
+                self.observe(x, y, task_idx)
 
 
 def handler(args):
@@ -293,10 +170,11 @@ def handler(args):
         load_split_datasets(config)
     )
 
+    task_specific = base_dataset_name(config) != "rotatedmnist"
     model = base_models.__dict__[config["model_class"]](
-        config, n_heads=None, n_classes=config["n"]
+        config, n_heads=n_tasks if task_specific else None, n_classes=config["n"]
     ).to(device)
-    train_scope, scope_tokens = apply_pred_strategy(model, config)
+    train_scope = utils.summarize_train_scope(model)
 
     base_params = sum(p.numel() for p in model.parameters())
 
@@ -311,7 +189,6 @@ def handler(args):
 
     warmup_epochs = config.get("warmup_epochs", 0)
     base_epochs = config["train_epochs"]
-    test_steps = config.get("test_steps", 0)
 
     for task_idx in range(n_tasks):
         epochs_this_task = (
@@ -323,31 +200,21 @@ def handler(args):
         with Profiler(label=f"task_{task_idx}") as p:
             trainer.train_on_task(
                 train_datasets[task_idx],
+                task_idx,
                 n_epochs=epochs_this_task,
                 batch_size=config["train_mb_size"],
             )
         task_profiles[task_idx] = p.result.summary()
 
-        # Previous tasks: with test-time adaptation. Future tasks: without
-        # (the task is unseen).
-        prev_acc = {}
-        for t in range(task_idx + 1):
-            acc = trainer.adapt_and_evaluate(
-                test_datasets[t], test_steps,
-                batch_size=config["eval_mb_size"],
+        previous_tasks_acc[task_idx] = evaluate_on_tasks(
+            model, test_datasets, task_idx, device, config["eval_mb_size"],
+            task_specific=task_specific,
+        )
+        if not task_specific and task_idx + 1 < n_tasks:
+            future_tasks_acc[task_idx] = evaluate_future_tasks(
+                model, test_datasets, task_idx, n_tasks, device,
+                config["eval_mb_size"],
             )
-            prev_acc[t] = round(acc, 4)
-        previous_tasks_acc[task_idx] = prev_acc
-
-        if task_idx + 1 < n_tasks:
-            future_acc = {}
-            for t in range(task_idx + 1, n_tasks):
-                acc = trainer._evaluate_no_adapt(
-                    test_datasets[t],
-                    batch_size=config["eval_mb_size"],
-                )
-                future_acc[t] = round(acc, 4)
-            future_tasks_acc[task_idx] = future_acc
 
         task_times[task_idx] = round(time.time() - task_start, 2)
 
@@ -374,6 +241,9 @@ def handler(args):
             "n_tasks": n_tasks,
             "mem_size": config["mem_size"],
             "inner_lr_init": config["inner_lr_init"],
-            "test_steps": test_steps,
+            "lr": config["alpha_lr_lr"],
+            "alpha_lr_lr": config["alpha_lr_lr"],
+            "evaluation_protocol": "task_incremental" if task_specific else "domain_incremental",
+            "test_steps": 0,
         }
     )

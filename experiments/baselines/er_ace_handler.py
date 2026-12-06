@@ -1,8 +1,7 @@
 """ER-ACE (Experience Replay with Asymmetric Cross-Entropy) baseline handler.
 
-Runs class-incremental. Current-task samples use cross-entropy masked to the
-current classes; replay samples use cross-entropy over all seen classes.
-That asymmetry is the key idea.
+Incoming examples use cross-entropy over the classes in their mini-batch.
+Replay examples use cross-entropy over all classes observed so far.
 
 Reference:
     Caccia et al., "New Insights on Reducing Abrupt Representation Change
@@ -27,6 +26,7 @@ from models import base_models
 from profiler import Profiler
 from baselines.baseline_handler import (
     load_split_datasets,
+    base_dataset_name,
     evaluate_on_tasks,
     evaluate_future_tasks,
     apply_pred_strategy,
@@ -70,18 +70,17 @@ class ReplayBufferXY:
         return len(self.buffer_x)
 
 
-def masked_cross_entropy(logits, targets, allowed_classes, num_classes):
+def masked_cross_entropy(logits, targets, allowed_classes):
     """Cross-entropy over allowed_classes only: other logits get -inf so they
     contribute zero probability in the softmax denominator."""
-    mask = torch.full((num_classes,), float("-inf"), device=logits.device)
-    mask[list(allowed_classes)] = 0.0
+    mask = logits.new_full((logits.size(1),), float("-inf"))
+    mask[allowed_classes] = 0.0
     masked_logits = logits + mask.unsqueeze(0)
     return nn.functional.cross_entropy(masked_logits, targets)
 
 
 def train_one_epoch(model, train_ds, optimizer, adam_optimizer, device,
-                    batch_size, current_classes, seen_classes, num_classes,
-                    buffer):
+                    batch_size, seen_classes, buffer):
     model.train()
     loader = torch.utils.data.DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
@@ -94,15 +93,17 @@ def train_one_epoch(model, train_ds, optimizer, adam_optimizer, device,
             adam_optimizer.zero_grad()
 
         logits = model(x)
+        current_classes = y.unique()
+        seen_classes[current_classes] = True
         loss = masked_cross_entropy(
-            logits, y, current_classes, num_classes
+            logits, y, current_classes
         )
 
         if len(buffer) > 0:
             buf_x, buf_y = buffer.sample(batch_size)
             buf_logits = model(buf_x)
             replay_loss = masked_cross_entropy(
-                buf_logits, buf_y, seen_classes, num_classes
+                buf_logits, buf_y, seen_classes
             )
             loss = loss + replay_loss
 
@@ -127,7 +128,7 @@ def handler(args):
 
     config_class_il = dict(config)
     config_class_il["class_il"] = True
-    train_datasets, test_datasets, task_labels, n_tasks = (
+    train_datasets, test_datasets, _, n_tasks = (
         load_split_datasets(config_class_il)
     )
 
@@ -151,7 +152,7 @@ def handler(args):
     base_params = sum(p.numel() for p in model.parameters())
 
     buffer = ReplayBufferXY(mem_size, device)
-    seen_classes = set()
+    seen_classes = torch.zeros(num_classes, device=device, dtype=torch.bool)
     previous_tasks_acc = {}
     future_tasks_acc = {}
     task_times = {}
@@ -163,12 +164,6 @@ def handler(args):
     )
 
     for task_idx in range(n_tasks):
-        if isinstance(task_labels[task_idx], (list, tuple)):
-            current_classes = set(int(c) for c in task_labels[task_idx])
-        else:
-            current_classes = set(range(num_classes))
-        seen_classes = seen_classes | current_classes
-
         epochs_this_task = (
             base_epochs + warmup_epochs if task_idx == 0 else base_epochs
         )
@@ -180,7 +175,7 @@ def handler(args):
                 train_one_epoch(
                     model, train_datasets[task_idx], optimizer,
                     adam_optimizer, device, config["train_mb_size"],
-                    current_classes, seen_classes, num_classes, buffer,
+                    seen_classes, buffer,
                 )
 
         task_profiles[task_idx] = p.result.summary()
@@ -219,6 +214,6 @@ def handler(args):
         base_params, extra={
             "mem_size": mem_size,
             "n_tasks": n_tasks,
-            "class_il": True,
+            "class_il": base_dataset_name(config) != "rotatedmnist",
         }
     )

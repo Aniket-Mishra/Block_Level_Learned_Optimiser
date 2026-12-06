@@ -106,15 +106,12 @@ class TransformerModel(nn.Module):
                     new_s = importance_scores[n].view(out_ch * in_ch, k * k)
 
                     all_model_weights.append(new_w)
-                    all_importance_scores.append(new_s)
+                    all_importance_scores.append(new_s.mean(dim=1, keepdim=True))
 
             all_model_weights = torch.cat(
                 all_model_weights
             )  # shape [seq_length, filter_size^2]
-            all_importance_scores = torch.stack(
-                [torch.mean(score) for score in all_importance_scores[0]]
-            )
-            all_importance_scores = all_importance_scores.unsqueeze(1)
+            all_importance_scores = torch.cat(all_importance_scores)
 
         all_model_weights = self.embedding(
             all_model_weights
