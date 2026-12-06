@@ -2,7 +2,11 @@
 
 import torch
 
-from .parameter_scope import DEFAULT_MIN_INIT_STD, _matches_filters
+from .parameter_scope import (
+    DEFAULT_MIN_INIT_STD,
+    _matches_filters,
+    calculate_initial_std,
+)
 
 
 def set_optimizer(
@@ -11,6 +15,7 @@ def set_optimizer(
     config_params,
     include_tokens=None,
     exclude_tokens=(),
+    transformer_optimizer=None,
 ):
     """Returns (model_optimizer, transformer_optimizer).
 
@@ -29,10 +34,15 @@ def set_optimizer(
     min_init_std = config_params.get("min_init_std", DEFAULT_MIN_INIT_STD)
     base_params = []
     for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
         is_transformer_managed = has_include and _matches_filters(
             name, include_tokens, exclude_tokens
         )
-        if is_transformer_managed and parameter.data.std().item() < min_init_std:
+        if (
+            is_transformer_managed
+            and calculate_initial_std(parameter, min_init_std) is None
+        ):
             is_transformer_managed = False
         if not is_transformer_managed:
             base_params.append(parameter)
@@ -44,9 +54,22 @@ def set_optimizer(
             lr=config_params["lr"],
             weight_decay=config_params["lambda_l2"],
         )
-    transformer_optimizer = make_transformer_optimizer(
-        transformer_model, config_params
-    )
+    if transformer_optimizer is None:
+        transformer_optimizer = make_transformer_optimizer(
+            transformer_model, config_params
+        )
+    else:
+        optimizer_parameters = {
+            id(parameter)
+            for group in transformer_optimizer.param_groups
+            for parameter in group["params"]
+        }
+        if optimizer_parameters != {
+            id(parameter) for parameter in transformer_model.parameters()
+        }:
+            raise ValueError(
+                "transformer_optimizer must optimize this transformer instance"
+            )
     return model_optimizer, transformer_optimizer
 
 

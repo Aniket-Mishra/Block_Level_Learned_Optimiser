@@ -3,6 +3,17 @@
 import math
 
 DEFAULT_MIN_INIT_STD = 1e-6
+DEFAULT_BLOCK_ROWS = 1
+
+
+def calculate_initial_std(parameter, minimum_std=DEFAULT_MIN_INIT_STD):
+    """Return an update scale only for trainable tensors with a defined spread."""
+    if not parameter.requires_grad or parameter.numel() < 2:
+        return None
+    initial_std = parameter.detach().std().item()
+    if not math.isfinite(initial_std) or initial_std <= 0 or initial_std < minimum_std:
+        return None
+    return initial_std
 
 
 def _segments_contain(parts, token_parts):
@@ -65,8 +76,7 @@ def summarize_train_scope(
         matches = _matches_filters(name, include_tokens, exclude_tokens)
         if matches:
             filter_matched_param_ids.add(id(p))
-        # "not (std < floor)" keeps NaN-std tensors, matching PROPOSED.__init__.
-        if matches and not (p.data.std().item() < min_init_std):
+        if matches and calculate_initial_std(p, min_init_std) is not None:
             selected.append((name, p))
 
     selected_tensor_numels = []
@@ -132,8 +142,23 @@ def summarize_train_scope(
     }
 
 
+def _row_block_dimensions(parameter_count, first_dimension, row_scale):
+    scaled_row_count = max(1, int(first_dimension * row_scale))
+    row_length = max(1, parameter_count // scaled_row_count)
+    return parameter_count // row_length, row_length
+
+
 def calculate_transformer_blocks(scope_summary, config):
-    """Computes block partitioning stats, mirroring TransformerModel exactly."""
+    """Count runtime blocks, where numeric zero means unscaled rows."""
+    return _count_transformer_blocks(scope_summary, config, zero_row_scale=1.0)
+
+
+def _count_transformer_blocks(scope_summary, config, *, zero_row_scale):
+    if config.get("max_tokens") is not None:
+        raise ValueError(
+            "max_tokens has been removed. Use block_rows for new runs. "
+            "Evaluate checkpoints trained with a token cap using their original code."
+        )
     strategy = config.get("block_strategy", "row_wise")
     layers = scope_summary["trainable_layer_stats"]
 
@@ -156,18 +181,17 @@ def calculate_transformer_blocks(scope_summary, config):
             if n_blocks > max_blocks:
                 max_blocks = n_blocks
     else:
-        block_rows = int(config.get("block_rows", 4))
-        row_scale = float(config.get("row_scale", 1.0))
+        block_rows = int(config.get("block_rows") or DEFAULT_BLOCK_ROWS)
+        configured_scale = config.get("row_scale", 1.0)
+        row_scale = zero_row_scale if configured_scale == 0 else float(configured_scale)
         for layer in layers:
             name = layer["name"]
             numel = layer["numel"]
-            d0 = layer["d0"]
+            first_dimension = layer["d0"]
             if numel == 0:
                 continue
-            d0_eff = max(1, int(d0 * row_scale))
-            row_len = max(1, numel // d0_eff)
-            d0_eff = numel // row_len
-            n_blocks = int(math.ceil(d0_eff / block_rows))
+            row_count, _ = _row_block_dimensions(numel, first_dimension, row_scale)
+            n_blocks = int(math.ceil(row_count / block_rows))
             blocks_per_param[name] = n_blocks
             total_blocks += n_blocks
             if n_blocks > max_blocks:

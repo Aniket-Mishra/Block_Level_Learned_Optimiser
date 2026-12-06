@@ -2,13 +2,16 @@
 Defaults for every config flag are in __init__.
 """
 
-import math
-
 import torch
 import torch.nn as nn
 from torch.nn import TransformerEncoder, TransformerEncoderLayer
 
-from .parameter_scope import calculate_transformer_blocks
+from .parameter_scope import (
+    DEFAULT_BLOCK_ROWS,
+    _count_transformer_blocks,
+    _row_block_dimensions,
+    calculate_transformer_blocks as calculate_transformer_blocks,
+)
 from .task_encoder import TaskEncoderGeneric
 
 # log_fan_in, log_fan_out, log_param_count, relative_depth, block_position.
@@ -28,17 +31,19 @@ class TransformerModel(nn.Module):
         self.device = config_params["device"]
 
         self.block_strategy = config_params.get("block_strategy", "row_wise")
-        self.block_rows = int(config_params.get("block_rows") or 4)
+        self.block_rows = int(config_params.get("block_rows") or DEFAULT_BLOCK_ROWS)
         self.row_scale = float(config_params.get("row_scale") or 1.0)
         self.importance_eps = float(config_params.get("importance_eps", 1e-3))
+        if config_params.get("feature_schema", "legacy") != "legacy":
+            raise ValueError(
+                "Evaluate checkpoints with normalized block features using their original code."
+            )
 
         self.use_layer_id = bool(config_params.get("use_layer_id", True))
         self.use_block_pos_embedding = bool(
             config_params.get("use_block_pos_embedding", self.use_layer_id)
         )
-        self.use_weight_stats = bool(
-            config_params.get("use_weight_stats", True)
-        )
+        self.use_weight_stats = bool(config_params.get("use_weight_stats", True))
         self.use_stability = bool(config_params.get("use_stability", True))
 
         self.use_tensor_embedding = bool(
@@ -46,17 +51,13 @@ class TransformerModel(nn.Module):
         )
         self.tensor_embed_dim = int(config_params.get("tensor_embed_dim", 8))
 
-        self.use_block_signature = bool(
-            config_params.get("use_block_signature", False)
-        )
+        self.use_block_signature = bool(config_params.get("use_block_signature", False))
 
         self.use_signed_gradient_basis = bool(
             config_params.get("use_signed_gradient_basis", False)
         )
 
-        self.use_pos_encoder = bool(
-            config_params.get("use_pos_encoder", False)
-        )
+        self.use_pos_encoder = bool(config_params.get("use_pos_encoder", False))
 
         # The continuous magnitude head for signed-gradient basis
         plasticity_scales_cfg = config_params.get("plasticity_scales", None)
@@ -81,19 +82,14 @@ class TransformerModel(nn.Module):
         else:
             self.plasticity_scales = None
 
-        self.nweights = int(base_model_info["selected_total_parameters"])
-        n_model_layers = int(
-            base_model_info.get("selected_parameter_tensors", 1)
-        )
+        n_model_layers = int(base_model_info.get("selected_parameter_tensors", 1))
 
         total_blocks, max_blocks_per_layer = self._init_block_sizes(
             config_params, base_model_info
         )
 
         if task_encoder is None:
-            self.te_model = TaskEncoderGeneric(
-                config_params
-            ).to(self.device)
+            self.te_model = TaskEncoderGeneric(config_params).to(self.device)
         else:
             self.te_model = task_encoder.to(self.device)
 
@@ -109,9 +105,7 @@ class TransformerModel(nn.Module):
             encoder_layers, num_layers=self.nlayers
         ).to(self.device)
 
-        # Per-block input dim. Order: importance(4), weight_stats(4)?,
-        # block_signature(5)?, tensor_embedding(D)? -> tbd ablation
-        in_dim = 4  # mean_imp_all, max_imp_all, mean_imp_pos, density_imp
+        in_dim = 4
         if self.use_weight_stats:
             in_dim += 4  # weight mean, std, abs.mean, abs.max
         if self.use_block_signature:
@@ -119,9 +113,7 @@ class TransformerModel(nn.Module):
         if self.use_tensor_embedding:
             in_dim += self.tensor_embed_dim
 
-        self.embedding = FeatureExtractor(in_dim, self.d_model - 1).to(
-            self.device
-        )
+        self.embedding = FeatureExtractor(in_dim, self.d_model - 1).to(self.device)
         if self.use_pos_encoder:
             self.pos_encoder = PositionalEncoding(
                 max_seq_len=1 + total_blocks,
@@ -134,9 +126,9 @@ class TransformerModel(nn.Module):
             ).to(self.device)
 
         if self.use_layer_id:
-            self.layer_embedding = nn.Embedding(
-                n_model_layers + 1, self.d_model
-            ).to(self.device)
+            self.layer_embedding = nn.Embedding(n_model_layers + 1, self.d_model).to(
+                self.device
+            )
         if self.use_block_pos_embedding:
             self.block_pos_embedding = nn.Embedding(
                 max_blocks_per_layer + 1, self.d_model
@@ -146,15 +138,12 @@ class TransformerModel(nn.Module):
         # The signed-gradient basis predicts K=3 coefficients per block
         # the scatter mixes them with element-level basis signals.
         basis_output_dim = 3 if self.use_signed_gradient_basis else 1
-        self.linear_blocks = nn.Linear(self.d_model, basis_output_dim).to(
-            self.device
-        )
+        self.linear_blocks = nn.Linear(self.d_model, basis_output_dim).to(self.device)
 
         self.tanh = nn.Tanh()
         self.init_weights()
 
-        # Layout cache, populated lazily on first forward.
-        self._block_cache = None
+        self._layouts = {}
 
     def _validate_config(self):
         if self.d_model % self.nhead != 0:
@@ -170,20 +159,15 @@ class TransformerModel(nn.Module):
 
     def _init_block_sizes(self, config_params, base_model_info):
         """Returns (total_blocks, max_blocks_per_layer) for sizing embeddings."""
+        # Preserve positional table sizes from existing zero-scale checkpoints.
+        block_info = _count_transformer_blocks(
+            base_model_info, config_params, zero_row_scale=0.0
+        )
         if self.block_strategy == "flatten":
             self.alpha = float(config_params["alpha"])
             self.beta = float(config_params["beta"])
-            tensor_numels = list(base_model_info["selected_tensor_numels"])
-            self.block_size_per_tensor = [
-                max(1, int(n**self.alpha / self.beta)) for n in tensor_numels
-            ]
 
-        block_info = calculate_transformer_blocks(
-            base_model_info, config_params
-        )
-        return block_info["total_blocks"], block_info[
-            "max_blocks_in_any_tensor"
-        ]
+        return block_info["total_blocks"], block_info["max_blocks_in_any_tensor"]
 
     def init_weights(self):
         initrange = 0.1
@@ -224,6 +208,7 @@ class TransformerModel(nn.Module):
         entries are addressed by global_indices. Padded entries point to a
         scratch slot zeroed before reductions.
         """
+        device = next(iter(weights.values())).device if weights else self.device
         names = []
         tensor_offsets = {}
         tensor_numels = []
@@ -238,28 +223,28 @@ class TransformerModel(nn.Module):
             tensor_shapes.append(tuple(weight.shape))
             running += weight.numel()
         n_total = running
-
         slices = []
         blocks_per_tensor = []
         for tensor_idx, name in enumerate(names):
             numel = tensor_numels[tensor_idx]
             weight = weights[name]
             if self.block_strategy == "flatten":
-                block_size = self.block_size_per_tensor[tensor_idx]
+                block_size = max(1, int(numel**self.alpha / self.beta))
                 bounds = [
                     (start, min(start + block_size, numel))
                     for start in range(0, numel, block_size)
                 ]
             else:
-                d0_eff = max(1, int(weight.shape[0] * self.row_scale))
-                row_len = max(1, numel // d0_eff)
-                d0_eff = numel // row_len
+                first_dimension = weight.shape[0] if weight.ndim else 1
+                row_count, row_length = _row_block_dimensions(
+                    numel, first_dimension, self.row_scale
+                )
                 bounds = [
                     (
-                        row_start * row_len,
-                        min(row_start + self.block_rows, d0_eff) * row_len,
+                        row_start * row_length,
+                        min(row_start + self.block_rows, row_count) * row_length,
                     )
-                    for row_start in range(0, d0_eff, self.block_rows)
+                    for row_start in range(0, row_count, self.block_rows)
                 ]
             blocks_per_tensor.append(len(bounds))
             for block_idx, (lo, hi) in enumerate(bounds):
@@ -275,28 +260,20 @@ class TransformerModel(nn.Module):
             (num_blocks, max_block_size),
             fill_value=n_total,  # sentinel: points at the zeroed scratch slot
             dtype=torch.long,
-            device=self.device,
+            device=device,
         )
         valid_mask = torch.zeros(
-            (num_blocks, max_block_size), dtype=torch.bool, device=self.device
+            (num_blocks, max_block_size), dtype=torch.bool, device=device
         )
-        layer_ids = torch.zeros(
-            num_blocks, dtype=torch.long, device=self.device
-        )
-        block_pos_ids = torch.zeros(
-            num_blocks, dtype=torch.long, device=self.device
-        )
-        block_sizes = torch.zeros(
-            num_blocks, dtype=torch.long, device=self.device
-        )
+        layer_ids = torch.zeros(num_blocks, dtype=torch.long, device=device)
+        block_pos_ids = torch.zeros(num_blocks, dtype=torch.long, device=device)
+        block_sizes = torch.zeros(num_blocks, dtype=torch.long, device=device)
 
         flat_indices_parts = []
         for b, (tensor_idx, name, lo, hi, block_idx) in enumerate(slices):
             size = hi - lo
             start = tensor_offsets[name] + lo
-            arange = torch.arange(
-                start, start + size, device=self.device, dtype=torch.long
-            )
+            arange = torch.arange(start, start + size, device=device, dtype=torch.long)
             global_indices[b, :size] = arange
             valid_mask[b, :size] = True
             layer_ids[b] = tensor_idx
@@ -307,10 +284,10 @@ class TransformerModel(nn.Module):
         flat_indices = (
             torch.cat(flat_indices_parts)
             if flat_indices_parts
-            else torch.empty(0, dtype=torch.long, device=self.device)
+            else torch.empty(0, dtype=torch.long, device=device)
         )
         block_ids_per_element = torch.arange(
-            num_blocks, device=self.device
+            num_blocks, device=device
         ).repeat_interleave(block_sizes)
 
         cache = {
@@ -320,6 +297,7 @@ class TransformerModel(nn.Module):
             "tensor_shapes": tensor_shapes,
             "blocks_per_tensor": blocks_per_tensor,
             "num_blocks": num_blocks,
+            "n_total": n_total,
             "global_indices": global_indices,
             "valid_mask": valid_mask,
             "valid_mask_f": valid_mask.float(),
@@ -329,13 +307,43 @@ class TransformerModel(nn.Module):
             "block_sizes_f": block_sizes.float().clamp(min=1.0),
             "flat_indices": flat_indices,
             "block_ids_per_element": block_ids_per_element,
-            "dense_output": flat_indices.numel() == self.nweights,
+            "dense_output": flat_indices.numel() == n_total,
         }
 
         if self.use_block_signature:
             cache["block_signature"] = self._compute_block_signature(cache)
 
         return cache
+
+    def get_layout(self, weights):
+        signature = tuple(
+            (name, tuple(weight.shape)) for name, weight in weights.items()
+        )
+        if signature not in self._layouts:
+            identity_flags = [
+                name
+                for name in (
+                    "use_layer_id",
+                    "use_tensor_embedding",
+                    "use_block_pos_embedding",
+                    "use_pos_encoder",
+                )
+                if getattr(self, name)
+            ]
+            if self._layouts and identity_flags:
+                raise ValueError(
+                    "Sharing across different model layouts requires disabling "
+                    + ", ".join(identity_flags)
+                )
+            self._layouts[signature] = self._build_layout(weights)
+        layout = self._layouts[signature]
+        if (
+            layout is not None
+            and layout["global_indices"].device != next(iter(weights.values())).device
+        ):
+            layout = self._build_layout(weights)
+            self._layouts[signature] = layout
+        return layout
 
     def _compute_block_signature(self, cache):
         """Per-block intrinsic descriptor of shape [num_blocks, 5].
@@ -358,13 +366,11 @@ class TransformerModel(nn.Module):
             fan_in_per_tensor.append(float(fan_in))
             fan_out_per_tensor.append(float(fan_out))
 
-        device = self.device
+        device = cache["layer_ids"].device
         dtype = torch.float32
 
         fan_in_t = torch.tensor(fan_in_per_tensor, device=device, dtype=dtype)
-        fan_out_t = torch.tensor(
-            fan_out_per_tensor, device=device, dtype=dtype
-        )
+        fan_out_t = torch.tensor(fan_out_per_tensor, device=device, dtype=dtype)
         blocks_per_tensor_t = torch.tensor(
             blocks_per_tensor, device=device, dtype=dtype
         )
@@ -379,9 +385,9 @@ class TransformerModel(nn.Module):
         relative_depth = layer_ids.to(dtype) / float(depth_denom)
 
         # block_position normalises within each tensor.
-        position_denom = (
-            blocks_per_tensor_t.index_select(0, layer_ids) - 1.0
-        ).clamp(min=1.0)
+        position_denom = (blocks_per_tensor_t.index_select(0, layer_ids) - 1.0).clamp(
+            min=1.0
+        )
         block_position = block_pos_ids.to(dtype) / position_denom
 
         log_param_count = torch.log1p(block_sizes_f)
@@ -414,6 +420,7 @@ class TransformerModel(nn.Module):
         raw_gradients,
         init_std_map,
         device,
+        cache,
     ):
         """Element-level updates from per-block alphas dotted with 3 basis signals.
 
@@ -433,7 +440,6 @@ class TransformerModel(nn.Module):
                 "signed-gradient basis requires raw_gradients and init_std_map"
             )
 
-        cache = self._block_cache
         flat_indices = cache["flat_indices"]
         block_sizes = cache["block_sizes"]
         block_sizes_f = cache["block_sizes_f"]
@@ -444,56 +450,38 @@ class TransformerModel(nn.Module):
         flat_gradient_parts = []
         for name in cache["names"]:
             flat_weight_parts.append(weights[name].reshape(-1))
-            flat_gradient_parts.append(
-                raw_gradients[name].reshape(-1).detach()
-            )
+            flat_gradient_parts.append(raw_gradients[name].reshape(-1).detach())
         flat_weight = torch.cat(flat_weight_parts)
         flat_gradient = torch.cat(flat_gradient_parts)
 
         weight_block_order = flat_weight[flat_indices]
         gradient_block_order = flat_gradient[flat_indices]
 
-        # init_std per element depends only on init_std_map and the fixed
-        # layout, so it is built once and cached.
-        init_std_block_order = cache.get("init_std_block_order")
-        if init_std_block_order is None:
-            init_std_per_element = torch.cat(
-                [
-                    torch.full_like(
-                        weights[name].reshape(-1), float(init_std_map[name])
-                    )
-                    for name in cache["names"]
-                ]
-            )
-            init_std_block_order = init_std_per_element[flat_indices]
-            cache["init_std_block_order"] = init_std_block_order
+        # Identically shaped models can have different initialization scales.
+        init_std_per_element = torch.cat(
+            [
+                torch.full_like(weights[name].reshape(-1), float(init_std_map[name]))
+                for name in cache["names"]
+            ]
+        )
+        init_std_block_order = init_std_per_element[flat_indices].clamp(min=1e-6)
 
         g_scale_per_block = torch.zeros(num_blocks, device=device)
         g_scale_per_block.scatter_add_(
             0, block_ids_per_element, gradient_block_order.abs()
         )
         g_scale_per_block = (g_scale_per_block / block_sizes_f).clamp(min=1e-6)
-        g_scale_per_element = g_scale_per_block.index_select(
-            0, block_ids_per_element
-        )
+        g_scale_per_element = g_scale_per_block.index_select(0, block_ids_per_element)
 
         basis_constant = torch.ones_like(weight_block_order)
-        basis_weight = (weight_block_order / init_std_block_order).clamp(
-            -3.0, 3.0
-        )
-        basis_gradient = (gradient_block_order / g_scale_per_element).clamp(
-            -3.0, 3.0
-        )
+        basis_weight = (weight_block_order / init_std_block_order).clamp(-3.0, 3.0)
+        basis_gradient = (gradient_block_order / g_scale_per_element).clamp(-3.0, 3.0)
         basis_per_element = torch.stack(
             [basis_constant, basis_weight, basis_gradient], dim=1
         )
 
-        alphas_per_element = block_alphas.index_select(
-            0, block_ids_per_element
-        )
-        update_block_order = (alphas_per_element * basis_per_element).sum(
-            dim=1
-        )
+        alphas_per_element = block_alphas.index_select(0, block_ids_per_element)
+        update_block_order = (alphas_per_element * basis_per_element).sum(dim=1)
 
         flat_score = torch.cat(
             [importance_scores[name].reshape(-1) for name in cache["names"]]
@@ -504,19 +492,19 @@ class TransformerModel(nn.Module):
         if cache["dense_output"]:
             return update_block_order
 
-        output_weights = torch.zeros(self.nweights, device=device)
+        output_weights = torch.zeros(cache["n_total"], device=device)
         output_weights[flat_indices] = update_block_order
         return output_weights
 
     def _build_blocks(
-        self, weights, importance_scores, prev_importance_scores=None
+        self,
+        weights,
+        importance_scores,
+        cache,
+        prev_importance_scores=None,
     ):
-        if self._block_cache is None:
-            built = self._build_layout(weights)
-            if built is None:
-                return None
-            self._block_cache = built
-        cache = self._block_cache
+        if cache is None:
+            return None
 
         weight_parts = [] if self.use_weight_stats else None
         importance_parts = []
@@ -533,9 +521,7 @@ class TransformerModel(nn.Module):
                     and name in prev_importance_scores
                 ):
                     prev_importance_parts.append(
-                        self._apply_eps(
-                            prev_importance_scores[name].reshape(-1)
-                        )
+                        self._apply_eps(prev_importance_scores[name].reshape(-1))
                     )
                 else:
                     prev_importance_parts.append(
@@ -551,18 +537,14 @@ class TransformerModel(nn.Module):
 
         if self.use_stability:
             flat_prev_importance = torch.cat(prev_importance_parts)
-            block_prev_importance = self._gather_blocks(
-                flat_prev_importance, cache
-            )
+            block_prev_importance = self._gather_blocks(flat_prev_importance, cache)
 
         mask_f = cache["valid_mask_f"]
         mask_bool = cache["valid_mask"]
         block_sizes_f = cache["block_sizes_f"]
 
         mean_imp_all = (block_importance * mask_f).sum(dim=1) / block_sizes_f
-        importance_for_max = block_importance.masked_fill(
-            ~mask_bool, float("-inf")
-        )
+        importance_for_max = block_importance.masked_fill(~mask_bool, float("-inf"))
         max_imp_all = importance_for_max.max(dim=1).values
         max_imp_all = max_imp_all.masked_fill(torch.isinf(max_imp_all), 0.0)
 
@@ -588,9 +570,7 @@ class TransformerModel(nn.Module):
         per_tensor_max = per_tensor_max.clamp(min=1e-8)
         mean_imp_pos_local = mean_imp_pos / per_tensor_max[layer_ids]
 
-        plasticity = torch.sqrt(
-            (mean_imp_pos_local * density_imp).clamp_min(0.0)
-        )
+        plasticity = torch.sqrt((mean_imp_pos_local * density_imp).clamp_min(0.0))
 
         if self.use_stability:
             prev_pos_mask = (block_prev_importance > 0) & mask_bool
@@ -604,19 +584,12 @@ class TransformerModel(nn.Module):
                 prev_pos_sum / safe_prev_pos_count,
                 torch.zeros_like(prev_pos_sum),
             )
-            stability = torch.sqrt(
-                (mean_imp_pos_prev * prev_density).clamp_min(0.0)
-            )
+            stability = torch.sqrt((mean_imp_pos_prev * prev_density).clamp_min(0.0))
             effective = torch.sqrt((plasticity * (1.0 - stability)))
         else:
             effective = plasticity
 
-        feature_columns = [
-            mean_imp_all,
-            max_imp_all,
-            mean_imp_pos,
-            density_imp,
-        ]
+        feature_columns = [mean_imp_all, max_imp_all, mean_imp_pos, density_imp]
 
         if self.use_weight_stats:
             block_weights_masked = block_weights * mask_f
@@ -637,23 +610,16 @@ class TransformerModel(nn.Module):
         block_stats = torch.stack(feature_columns, dim=1)
 
         if self.use_block_signature:
-            block_stats = torch.cat(
-                [block_stats, cache["block_signature"]], dim=1
-            )
+            block_stats = torch.cat([block_stats, cache["block_signature"]], dim=1)
 
         block_scores = plasticity
 
         plasticity_level_ids = None
-        if (
-            self.plasticity_scales is not None
-            and not self.use_signed_gradient_basis
-        ):
+        if self.plasticity_scales is not None and not self.use_signed_gradient_basis:
             n_levels = self.plasticity_scales.numel()
             effective_clamped = effective.clamp(0.0, 1.0)
             plasticity_level_ids = (
-                torch.floor(effective_clamped * n_levels)
-                .long()
-                .clamp(0, n_levels - 1)
+                torch.floor(effective_clamped * n_levels).long().clamp(0, n_levels - 1)
             )
 
         return (
@@ -687,12 +653,13 @@ class TransformerModel(nn.Module):
                 f"Task encoder output dim {task_encoding.size(-1)} != d_model {self.d_model}"
             )
 
+        cache = self.get_layout(weights)
         result = self._build_blocks(
-            weights, importance_scores, prev_importance_scores
+            weights, importance_scores, cache, prev_importance_scores
         )
         if result is None:
             return self.linear_task(task_encoding), torch.zeros(
-                self.nweights, device=device
+                sum(weight.numel() for weight in weights.values()), device=device
             )
 
         (
@@ -710,9 +677,7 @@ class TransformerModel(nn.Module):
 
         block_feats = self.embedding(block_stats)
 
-        block_tokens = torch.cat(
-            [block_feats, block_scores.unsqueeze(1)], dim=1
-        )
+        block_tokens = torch.cat([block_feats, block_scores.unsqueeze(1)], dim=1)
 
         if self.use_layer_id:
             block_tokens = block_tokens + self.layer_embedding(layer_ids)
@@ -727,9 +692,7 @@ class TransformerModel(nn.Module):
         output_task = self.linear_task(output[: task_encoding.shape[0]])
         block_output = output[task_encoding.shape[0] :]
 
-        block_head_output = (
-            self.tanh(self.linear_blocks(block_output)) * self.clamp
-        )
+        block_head_output = self.tanh(self.linear_blocks(block_output)) * self.clamp
 
         if self.use_signed_gradient_basis:
             if self.plasticity_scales is not None:
@@ -738,13 +701,9 @@ class TransformerModel(nn.Module):
                 log_span = max_s.log() - min_s.log()
                 effective_clamped = effective.clamp(0.0, 1.0)
 
-                raw_magnitude = torch.exp(
-                    min_s.log() + effective_clamped * log_span
-                )
+                raw_magnitude = torch.exp(min_s.log() + effective_clamped * log_span)
 
-                magnitude = (raw_magnitude - min_s) / (max_s - min_s).clamp(
-                    min=1e-12
-                )
+                magnitude = (raw_magnitude - min_s) / (max_s - min_s).clamp(min=1e-12)
                 magnitude = magnitude * max_s
 
                 block_head_output = block_head_output * magnitude.unsqueeze(1)
@@ -755,22 +714,19 @@ class TransformerModel(nn.Module):
                 raw_gradients=raw_gradients,
                 init_std_map=init_std_map,
                 device=device,
+                cache=cache,
             )
         else:
             block_updates = block_head_output.squeeze(1)
             if plasticity_level_ids is not None:
                 block_updates = (
-                    block_updates
-                    * self.plasticity_scales[plasticity_level_ids]
+                    block_updates * self.plasticity_scales[plasticity_level_ids]
                 )
-            cache = self._block_cache
-            repeated_updates = block_updates.repeat_interleave(
-                cache["block_sizes"]
-            )
+            repeated_updates = block_updates.repeat_interleave(cache["block_sizes"])
             if cache["dense_output"]:
                 output_weights = repeated_updates
             else:
-                output_weights = torch.zeros(self.nweights, device=device)
+                output_weights = torch.zeros(cache["n_total"], device=device)
                 output_weights[cache["flat_indices"]] = repeated_updates
 
         return output_task, output_weights

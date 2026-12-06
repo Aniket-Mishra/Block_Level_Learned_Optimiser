@@ -16,6 +16,7 @@ from .optimizer_setup import (
 from .parameter_scope import (
     DEFAULT_MIN_INIT_STD,
     _name_matches_any_token,
+    calculate_initial_std,
 )
 from .training_utils import (
     CoherenceController,
@@ -89,10 +90,7 @@ def estimate_importance(c, model, managed_names):
             param.grad = None
             continue
 
-        if not param.requires_grad or param.grad is None:
-            continue
-
-        grad = param.grad.clone()
+        grad = param.grad.clone() if param.grad is not None else torch.zeros_like(param)
         weights_info["data"][name] = param.data.clone()
         weights_info["grad"][name] = grad
         if isinstance(c, dict):
@@ -135,14 +133,10 @@ def _controller_row(
         "step": step,
         "event": event,
         "coherence": (
-            controller.last_coherence
-            if controller.last_coherence is not None
-            else ""
+            controller.last_coherence if controller.last_coherence is not None else ""
         ),
         "neg_votes": (
-            controller.last_neg_votes
-            if controller.last_neg_votes is not None
-            else ""
+            controller.last_neg_votes if controller.last_neg_votes is not None else ""
         ),
         "q": controller.q,
         "n_decays": controller.n_decays,
@@ -156,7 +150,13 @@ def _controller_row(
 
 class PROPOSED:
     def __init__(
-        self, model, transformer, criterion, config_params, batch_generator_class
+        self,
+        model,
+        transformer,
+        criterion,
+        config_params,
+        batch_generator_class,
+        transformer_optimizer=None,
     ):
         self.model = model
         self.transformer_model = transformer
@@ -166,6 +166,7 @@ class PROPOSED:
 
         # Hot-path caches; treated as read-only after construction.
         self._mse_loss = nn.MSELoss()
+        self._dummy_loss_weight = float(config_params.get("dummy_loss_weight", 1e-3))
         self._lr_inner = self.config_params["lr_inner"]
         self._lambda_l2 = self.config_params["lambda_l2"]
         self._top_k = self.config_params["top_K"]
@@ -174,11 +175,16 @@ class PROPOSED:
         self._device = self.config_params["device"]
 
         self.model_optimizer, self.transformer_optimizer = set_optimizer(
-            self.model, self.transformer_model, config_params
+            self.model,
+            self.transformer_model,
+            config_params,
+            transformer_optimizer=transformer_optimizer,
         )
-        self._outer_opt_name = str(
-            config_params.get("outer_optimizer", "adam")
-        ).lower()
+        self._outer_opt_name = str(config_params.get("outer_optimizer", "adam")).lower()
+        if transformer_optimizer is not None and self._outer_opt_name != "adam":
+            raise ValueError(
+                "A shared transformer_optimizer requires outer_optimizer='adam'"
+            )
 
         # Managed-tensor cache. The init_std floor drops constant-init tensors
         # (BatchNorm weight/bias, biases). It is read from config so this
@@ -188,32 +194,33 @@ class PROPOSED:
         token_matched_names = {
             name
             for name, _ in self.model.named_parameters()
-            if _name_matches_any_token(
-                name, self.model.pred_with_transformer
-            )
+            if _name_matches_any_token(name, self.model.pred_with_transformer)
         }
         self._init_std = {}
         self._weight_clamp = {}
         managed_names = []
-        min_init_std = config_params.get(
-            "min_init_std", DEFAULT_MIN_INIT_STD
-        )
+        min_init_std = config_params.get("min_init_std", DEFAULT_MIN_INIT_STD)
         for name, param in self.model.named_parameters():
             if name not in token_matched_names:
                 continue
-            init_std = param.data.std().item()
-            if init_std < min_init_std:
+            init_std = calculate_initial_std(param, min_init_std)
+            if init_std is None:
                 continue
             managed_names.append(name)
             self._init_std[name] = init_std
             # Clamp in init_std units, no absolute floor.
             self._weight_clamp[name] = 30 * init_std
         self._transformer_managed_names = frozenset(managed_names)
+        if not managed_names:
+            raise ValueError(
+                "No trainable tensors qualify for learned updates. Select tensors "
+                "with more than one element and a finite, positive initial standard deviation."
+            )
         self.theta = {
             "model": {
                 n: w
                 for n, w in self.model.named_parameters()
-                if n not in self._transformer_managed_names
+                if n not in self._transformer_managed_names and w.requires_grad
             },
             "transformer": {
                 n: w
@@ -227,9 +234,7 @@ class PROPOSED:
 
         self._use_ema = bool(config_params.get("use_ema", False))
         self._ema_beta = float(config_params.get("ema_beta", 0.95))
-        self._ema_objective = str(
-            config_params.get("ema_objective", "mas")
-        ).lower()
+        self._ema_objective = str(config_params.get("ema_objective", "mas")).lower()
         if self._use_ema and self._ema_objective not in ("ce", "mas"):
             raise ValueError(
                 f"ema_objective must be 'ce' or 'mas', got {self._ema_objective!r}"
@@ -259,9 +264,7 @@ class PROPOSED:
         self._main_transformer_named_params = list(
             self.transformer_model.named_parameters()
         )
-        self._main_transformer_param_lookup = dict(
-            self._main_transformer_named_params
-        )
+        self._main_transformer_param_lookup = dict(self._main_transformer_named_params)
         self._main_transformer_parameters = [
             param for _, param in self._main_transformer_named_params
         ]
@@ -357,6 +360,8 @@ class PROPOSED:
             return None, 1.0
 
         c0 = self.config_params["c"]
+        if c0 == 1.0:
+            return None, c0
         c = {
             name: 1.0 - (1.0 - c0) * prev[name]
             for name, _ in self._main_model_managed_params
@@ -382,25 +387,26 @@ class PROPOSED:
         )
 
         if self._top_k != 1.0 and self.task > 0:
-            weights_info["score"] = select_top_k(
-                weights_info["score"], self._top_k
-            )
+            weights_info["score"] = select_top_k(weights_info["score"], self._top_k)
 
         return weights_info
 
     def update_model_parameters(self, weight_updates, model):
+        expected_updates = sum(
+            parameter.numel() for _, parameter in self._managed_params_for(model)
+        )
+        if weight_updates.numel() != expected_updates:
+            raise ValueError(
+                f"Expected {expected_updates} weight updates, got {weight_updates.numel()}"
+            )
         update_counter = 0
         updated_parameters = {}
         for name, param in self._managed_params_for(model):
             param_data = param.data
             param_size = param.numel()
-            try:
-                layer_update = weight_updates[
-                    update_counter : update_counter + param_size
-                ].reshape(param.shape)
-            except RuntimeError as e:
-                print(f"Shape mismatch on {name}: {e}")
-                layer_update = torch.zeros_like(param)
+            layer_update = weight_updates[
+                update_counter : update_counter + param_size
+            ].reshape(param.shape)
 
             # Scale by this tensor's init_std so a transformer output of
             # magnitude 1.0 means "one init standard deviation" in every layer.
@@ -411,10 +417,12 @@ class PROPOSED:
             updated_parameters[name] = param_data.clone()
 
             update_counter += param_size
-        assert update_counter == len(weight_updates), (
-            "Different number of weights and weight updates"
-        )
         return updated_parameters
+
+    def _task_loss(self, output_task, task_id):
+        if self._dummy_loss_weight == 0.0:
+            return output_task.new_zeros(())
+        return self._mse_loss(output_task.squeeze(), task_id)
 
     def get_updated_params(
         self,
@@ -430,9 +438,7 @@ class PROPOSED:
         if transformer_model is None:
             transformer_model = self.transformer_model
 
-        weights_info = self.compute_importance_score(
-            params_dict, batch, c, model
-        )
+        weights_info = self.compute_importance_score(params_dict, batch, c, model)
 
         if transformer_model is self.transformer_model:
             transformer_params = self._main_transformer_param_lookup.copy()
@@ -466,50 +472,41 @@ class PROPOSED:
         del transformer_params
         weights_info["update"] = weight_updates
 
-        updated_model_params = self.update_model_parameters(
-            weight_updates, model
-        )
+        updated_model_params = self.update_model_parameters(weight_updates, model)
         updated_model_params.update(params_dict["model"])
         return output_task, updated_model_params, weights_info
 
     def one_inner_loop(self, params_dict, batch, task_id, c, device=None):
-        output_task, updated_model_params, weights_info = (
-            self.get_updated_params(
-                params_dict,
-                batch,
-                c,
-                self.model,
-                self.transformer_model,
-                device,
-            )
+        output_task, updated_model_params, weights_info = self.get_updated_params(
+            params_dict,
+            batch,
+            c,
+            self.model,
+            self.transformer_model,
+            device,
         )
-        predictions = func_call(
-            self.model, updated_model_params, batch.x_sp
-        )
+        predictions = func_call(self.model, updated_model_params, batch.x_sp)
         inner_loss = self.criterion(predictions, batch.y_sp)
-        # dummy_loss exists only to attach gradients to the transformer.
-        dummy_loss = self._mse_loss(output_task.squeeze(), task_id)
+        dummy_loss = self._task_loss(output_task, task_id)
         l2reg = l2_regularization(updated_model_params)
-        inner_loss = inner_loss + 1e-3 * dummy_loss + self._lambda_l2 * l2reg
+        inner_loss = (
+            inner_loss + self._dummy_loss_weight * dummy_loss + self._lambda_l2 * l2reg
+        )
 
-        all_params_dict = {
-            **params_dict["model"],
-            **params_dict["transformer"],
-        }
-        grads = torch.autograd.grad(inner_loss, all_params_dict.values())
+        parameters = [
+            (group, name, parameter)
+            for group, named_parameters in params_dict.items()
+            for name, parameter in named_parameters.items()
+        ]
+        gradients = torch.autograd.grad(
+            inner_loss, [parameter for _, _, parameter in parameters], allow_unused=True
+        )
 
         new_params_dict = {"model": {}, "transformer": {}}
-        for (name, w), w_grad in zip(all_params_dict.items(), grads):
-            if name not in updated_model_params:
-                new_params_dict["transformer"][name] = (
-                    w - self._lr_inner * w_grad
-                )
-                continue
-
-            if name in self._transformer_managed_names:
-                continue
-
-            new_params_dict["model"][name] = w - self._lr_inner * w_grad
+        for (group, name, parameter), gradient in zip(parameters, gradients):
+            new_params_dict[group][name] = (
+                parameter if gradient is None else parameter - self._lr_inner * gradient
+            )
         del updated_model_params
         return new_params_dict, weights_info, inner_loss
 
@@ -588,9 +585,7 @@ class PROPOSED:
             "lr": current_lr,
             "c": c_value,
             "meta_grad_cosine_sim": (
-                meta_grad_cosine_sim
-                if meta_grad_cosine_sim is not None
-                else ""
+                meta_grad_cosine_sim if meta_grad_cosine_sim is not None else ""
             ),
             "meta_grad_dead_frac_mean": meta_grad_dead_frac_mean,
             "meta_grad_norm": meta_grad_norm,
@@ -602,7 +597,7 @@ class PROPOSED:
         }
 
         per_tensor_rows = []
-        cache = self.transformer_model._block_cache
+        cache = self.transformer_model.get_layout(weights_info["data"])
         if cache is not None and "update" in weights_info:
             update_flat = weights_info["update"].detach()
             model_params = self._main_model_param_lookup
@@ -614,9 +609,7 @@ class PROPOSED:
                 clamp_limit = self._weight_clamp.get(name)
                 if clamp_limit is not None and name in model_params:
                     w = model_params[name].data
-                    clamp_frac = (
-                        (w.abs() >= clamp_limit - 1e-8).float().mean().item()
-                    )
+                    clamp_frac = (w.abs() >= clamp_limit - 1e-8).float().mean().item()
                 else:
                     clamp_frac = 0.0
                 per_tensor_rows.append(
@@ -678,11 +671,16 @@ class PROPOSED:
             )
         )
 
-    def fit(self, data, task_id, save_dir=None, print_output=True):
+    def fit(
+        self,
+        data,
+        task_id,
+        save_dir=None,
+        print_output=True,
+        transformer_scheduler=None,
+    ):
         log_interval = int(self.config_params.get("log_interval", 500))
-        checkpoint_interval = int(
-            self.config_params.get("checkpoint_interval", 5000)
-        )
+        checkpoint_interval = int(self.config_params.get("checkpoint_interval", 5000))
 
         self.task = int(task_id)
         task_id_tensor = torch.tensor(
@@ -701,18 +699,24 @@ class PROPOSED:
                 self.transformer_model, self.config_params
             )
 
-        transformer_scheduler = CustomLRScheduler(
-            self.transformer_optimizer,
-            self.config_params,
-            self.task,
-            lr_init=1.0 if use_prodigy else None,
-            use_warmup=not use_prodigy,
-        )
-        current_task_steps = (
-            self.config_params["warmup_steps"] + self.config_params["steps"]
-            if self.task == 0
-            else self.config_params["steps"]
-        )
+        if transformer_scheduler is None:
+            transformer_scheduler = CustomLRScheduler(
+                self.transformer_optimizer,
+                self.config_params,
+                self.task,
+                lr_init=1.0 if use_prodigy else None,
+                use_warmup=not use_prodigy,
+            )
+            warmup_steps = self.config_params["warmup_steps"] if self.task == 0 else 0
+        else:
+            if transformer_scheduler.optimizer is not self.transformer_optimizer:
+                raise ValueError(
+                    "transformer_scheduler must use this trainer's outer optimizer"
+                )
+            warmup_steps = max(
+                0, transformer_scheduler.warmup_steps - transformer_scheduler.last_epoch
+            )
+        current_task_steps = self.config_params["steps"] + warmup_steps
 
         batch_generator = self._batch_generator_class(data, self.config_params)
 
@@ -728,9 +732,7 @@ class PROPOSED:
             save_dir / "metrics_steps.csv" if save_dir is not None else None
         )
         metrics_per_tensor_path = (
-            save_dir / "metrics_per_tensor.csv"
-            if save_dir is not None
-            else None
+            save_dir / "metrics_per_tensor.csv" if save_dir is not None else None
         )
 
         buffered_step_rows = []
@@ -742,9 +744,7 @@ class PROPOSED:
             q=int(self.config_params.get("controller_q", 4)),
             max_decays=int(self.config_params.get("controller_max_decays", 3)),
         )
-        controller_start = (
-            self.config_params["warmup_steps"] if self.task == 0 else 0
-        )
+        controller_start = self.config_params["warmup_steps"] if self.task == 0 else 0
         converged_step = None
         controller_event_rows = []
         fit_start_time = time.perf_counter()
@@ -773,18 +773,24 @@ class PROPOSED:
             timer_accum["inner"] += time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            output_task, updated_model_params, weights_info = (
-                self.get_updated_params(new_theta, batch, c)
+            output_task, updated_model_params, weights_info = self.get_updated_params(
+                new_theta, batch, c
             )
             updated_model_params.update(new_theta["model"])
-            predictions = func_call(
-                self.model, updated_model_params, batch.x_qr
-            )
+            predictions = func_call(self.model, updated_model_params, batch.x_qr)
 
             inner_loss = self.criterion(predictions, batch.y_qr)
-            dummy_loss = self._mse_loss(output_task.squeeze(), task_id_tensor)
+            dummy_loss = self._task_loss(output_task, task_id_tensor)
             l2reg = l2_regularization(updated_model_params)
-            loss = inner_loss + 1e-3 * dummy_loss + self._lambda_l2 * l2reg
+            loss = (
+                inner_loss
+                + self._dummy_loss_weight * dummy_loss
+                + self._lambda_l2 * l2reg
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite outer loss at task {self.task}, step {step + 1}"
+                )
             _sync()
             timer_accum["outer_fwd"] += time.perf_counter() - t0
 
@@ -799,7 +805,11 @@ class PROPOSED:
                 self._compute_meta_grad_diagnostics()
             )
 
-            if meta_grad_norm > 0 and step >= controller_start:
+            if (
+                self.config_params.get("use_controller", True)
+                and meta_grad_norm > 0
+                and step >= controller_start
+            ):
                 action = controller.update(self._prev_meta_grad)
                 if action is not None:
                     if action == controller.DECAY:
@@ -833,9 +843,11 @@ class PROPOSED:
                         f"{controller.last_coherence:.3e})"
                     )
 
-            torch.nn.utils.clip_grad_norm_(self._main_model_parameters, 2.0)
             torch.nn.utils.clip_grad_norm_(
-                self._main_transformer_parameters, 1.0
+                self._main_model_parameters, 2.0, error_if_nonfinite=True
+            )
+            torch.nn.utils.clip_grad_norm_(
+                self._main_transformer_parameters, 1.0, error_if_nonfinite=True
             )
 
             if self.model_optimizer is not None:
@@ -862,13 +874,9 @@ class PROPOSED:
                 )
 
                 if print_output:
-                    self._print_log(
-                        step_row, per_tensor_rows, timer_ms, window_steps
-                    )
+                    self._print_log(step_row, per_tensor_rows, timer_ms, window_steps)
 
-                step_row["lr_decay_factor"] = (
-                    transformer_scheduler.decay_factor
-                )
+                step_row["lr_decay_factor"] = transformer_scheduler.decay_factor
                 step_row["ctrl_n_decays"] = controller.n_decays
                 step_row["ctrl_last_coherence"] = (
                     controller.last_coherence
@@ -888,35 +896,36 @@ class PROPOSED:
                 timer_window_start = step + 1
 
             if (
-                (step + 1) % checkpoint_interval == 0
-                or (step + 1) % current_task_steps == 0
-                or converged_step is not None
+                save_dir is not None
+                and checkpoint_interval > 0
+                and (
+                    (step + 1) % checkpoint_interval == 0
+                    or (step + 1) % current_task_steps == 0
+                    or converged_step is not None
+                )
             ):
-                if save_dir is not None:
-                    checkpoint = {
-                        "step": step + 1,
-                        "model_state_dict": self.model.state_dict(),
-                        "transformer_state_dict": self.transformer_model.state_dict(),
-                        "transformer_optimizer_state_dict": self.transformer_optimizer.state_dict(),
-                    }
-                    if self.model_optimizer is not None:
-                        checkpoint["model_optimizer_state_dict"] = (
-                            self.model_optimizer.state_dict()
-                        )
-                    torch.save(
-                        checkpoint,
-                        save_dir
-                        / f"model_checkpoint_task{int(self.task)}_step{step + 1}.pth",
+                checkpoint = {
+                    "step": step + 1,
+                    "model_state_dict": self.model.state_dict(),
+                    "transformer_state_dict": self.transformer_model.state_dict(),
+                    "transformer_optimizer_state_dict": self.transformer_optimizer.state_dict(),
+                }
+                if self.model_optimizer is not None:
+                    checkpoint["model_optimizer_state_dict"] = (
+                        self.model_optimizer.state_dict()
                     )
+                torch.save(
+                    checkpoint,
+                    save_dir
+                    / f"model_checkpoint_task{int(self.task)}_step{step + 1}.pth",
+                )
 
             if converged_step is not None:
                 break
 
             transformer_scheduler.step()
 
-        _append_csv_rows(
-            metrics_steps_path, _METRICS_STEPS_FIELDS, buffered_step_rows
-        )
+        _append_csv_rows(metrics_steps_path, _METRICS_STEPS_FIELDS, buffered_step_rows)
         _append_csv_rows(
             metrics_per_tensor_path,
             _METRICS_PER_TENSOR_FIELDS,
@@ -924,17 +933,13 @@ class PROPOSED:
         )
         if save_dir is not None:
             steps_run = (
-                converged_step
-                if converged_step is not None
-                else current_task_steps
+                converged_step if converged_step is not None else current_task_steps
             )
             controller_event_rows.append(
                 _controller_row(
                     self.task,
                     steps_run,
-                    "converged"
-                    if converged_step is not None
-                    else "budget_cap",
+                    "converged" if converged_step is not None else "budget_cap",
                     controller,
                     transformer_scheduler,
                     current_task_steps,
@@ -960,27 +965,38 @@ class PROPOSED:
             self._consolidated_norm = None
 
         weights_info["converged_step"] = converged_step
+        weights_info["steps_run"] = step + 1
         return self, weights_info
 
-    def adapt_and_evaluate(
-        self, batch, task_id, device=None, print_output=False
-    ):
+    def adapt_and_evaluate(self, batch, task_id, device=None, print_output=False):
         if device is None:
             device = self._device
         task_idx = torch.tensor(task_id, dtype=torch.float).to(device)
         eval_model = copy.deepcopy(self.model).to(device)
-        eval_transformer = copy.deepcopy(self.transformer_model).to(device)
+        # Layout tensors are immutable; copying every model's layout multiplies
+        # evaluation memory when one optimizer serves several large models.
+        eval_transformer = copy.deepcopy(
+            self.transformer_model,
+            memo={
+                id(
+                    self.transformer_model._layouts
+                ): self.transformer_model._layouts.copy()
+            },
+        ).to(device)
+        frozen_evaluation = self.config_params.get("query_eval_mode", False)
+        if frozen_evaluation:
+            eval_model.eval()
+            eval_transformer.requires_grad_(False).eval()
+        c = self.compute_c(0, self._test_steps)[0] if frozen_evaluation else None
 
         theta = {
             "model": {
                 n: w
                 for n, w in eval_model.named_parameters()
-                if n not in self._transformer_managed_names
+                if n not in self._transformer_managed_names and w.requires_grad
             },
             "transformer": {
-                n: w
-                for n, w in eval_transformer.named_parameters()
-                if w.requires_grad
+                n: w for n, w in eval_transformer.named_parameters() if w.requires_grad
             },
         }
         optimizer = torch.optim.SGD(
@@ -996,29 +1012,42 @@ class PROPOSED:
         test_accuracy = []
         for step in range(self._test_steps):
             optimizer.zero_grad()
-            predictions = func_call(eval_model, None, batch.x_qr)
-            loss = self.criterion(predictions, batch.y_qr)
+            with torch.no_grad():
+                predictions = func_call(eval_model, None, batch.x_qr)
+                loss = self.criterion(predictions, batch.y_qr)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite evaluation query loss for task {task_id}"
+                )
             acc = accuracy(predictions, batch.y_qr)
             test_accuracy.append(acc)
             test_loss.append(loss.item())
+            if frozen_evaluation and step + 1 == self._test_steps:
+                break
 
-            output_task, updated_model_params, weights_info = (
-                self.get_updated_params(
-                    theta,
-                    batch,
-                    c=None,
-                    model=eval_model,
-                    transformer_model=eval_transformer,
-                    device=device,
-                )
+            output_task, updated_model_params, _ = self.get_updated_params(
+                theta,
+                batch,
+                c=c,
+                model=eval_model,
+                transformer_model=eval_transformer,
+                device=device,
             )
-            predictions = func_call(
-                eval_model, updated_model_params, batch.x_sp
-            )
+            if not (theta["model"] or theta["transformer"]):
+                continue
+            predictions = func_call(eval_model, updated_model_params, batch.x_sp)
             inner_loss = self.criterion(predictions, batch.y_sp)
-            dummy_loss = self._mse_loss(output_task.squeeze(), task_idx)
+            dummy_loss = self._task_loss(output_task, task_idx)
             l2reg = l2_regularization(updated_model_params)
-            loss = inner_loss + 1e-3 * dummy_loss + self._lambda_l2 * l2reg
+            loss = (
+                inner_loss
+                + self._dummy_loss_weight * dummy_loss
+                + self._lambda_l2 * l2reg
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite evaluation support loss for task {task_id}"
+                )
             loss.backward()
             optimizer.step()
 
