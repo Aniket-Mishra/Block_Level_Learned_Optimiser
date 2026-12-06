@@ -135,7 +135,13 @@ class TaskEncoderResNet(nn.Module):
         super().__init__()
         self.config_params = config_params
 
-        pretrained_task_encoder = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+        # Frozen transfer restores the full encoder from the optimizer checkpoint.
+        weights = (
+            models.ResNet18_Weights.DEFAULT
+            if config_params.get("train_transformer", True)
+            else None
+        )
+        pretrained_task_encoder = models.resnet18(weights=weights)
         self.pretrained_task_encoder = nn.Sequential(
             *list(pretrained_task_encoder.children())[:-1]
         )
@@ -155,6 +161,8 @@ class TaskEncoderResNet(nn.Module):
     def forward(self, x):
         # Frozen weights still let BatchNorm overwrite its running stats in train mode.
         self.pretrained_task_encoder.eval()
+        if x.shape[1] == 1:
+            x = x.expand(-1, 3, -1, -1)
         if x.shape[-1] != 224 or x.shape[-2] != 224:
             x = F.interpolate(x, size=(224, 224), mode="bicubic", align_corners=False)
         x = self.pretrained_task_encoder(x)

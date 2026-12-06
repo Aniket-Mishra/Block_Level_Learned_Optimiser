@@ -155,6 +155,12 @@ def _apply_pred_strategy(model, config):
 
 
 def _build_task_encoder(config, device, base_name=None):
+    if config.get("task_encoder") == "none":
+        return utils.LambdaLayer(
+            lambda inputs: inputs.new_zeros(config["embedding_size"])
+        ).to(device)
+    if config.get("task_encoder") == "resnet18":
+        return task_encoder_models.TaskEncoderResNet(config_params=config).to(device)
     model_class = config["model_class"]
     if base_name is None:
         base_name = base_dataset_name(config)
@@ -194,7 +200,10 @@ def _build_task_encoder(config, device, base_name=None):
     )
 
 
-def _init_method(config, n_tasks, device, base_name=None):
+def _init_method(
+    config, n_tasks, device, base_name=None, transformer=None,
+    transformer_optimizer=None,
+):
     print("Initializing the models")
     criterion = nn.CrossEntropyLoss().to(device)
 
@@ -222,26 +231,34 @@ def _init_method(config, n_tasks, device, base_name=None):
         )
 
     block_info = utils.calculate_transformer_blocks(train_scope, config)
+    partition = (
+        f"strategy={config.get('block_strategy', 'row_wise')}, "
+        f"block_rows={config.get('block_rows')}, row_scale={config.get('row_scale')}"
+    )
     print(
         f"total_blocks={block_info['total_blocks']} "
-        f"(strategy={config.get('block_strategy', 'row_wise')}, "
-        f"block_rows={config.get('block_rows')}, row_scale={config.get('row_scale')})\n"
+        f"({partition})\n"
         f"max_blocks_in_any_tensor={block_info['max_blocks_in_any_tensor']}"
     )
 
-    task_encoder = _build_task_encoder(config, device, base_name=base_name)
-    transformer_model = TransformerModel(
-        config_params=config,
-        base_model_info=train_scope,
-        task_encoder=task_encoder,
-    ).to(device)
+    if transformer is None:
+        task_encoder = _build_task_encoder(config, device, base_name=base_name)
+        transformer = TransformerModel(
+            config_params=config,
+            base_model_info=train_scope,
+            task_encoder=task_encoder,
+        ).to(device)
+    if not config.get("train_transformer", True):
+        transformer.requires_grad_(False)
+        transformer.eval()
 
     method = PROPOSED(
         model,
-        transformer_model,
+        transformer,
         criterion,
         config,
         batch_generator_class=dataset.BatchGenerator,
+        transformer_optimizer=transformer_optimizer,
     )
     method.base_model_train_scope = train_scope
     method.base_model_block_info = block_info
