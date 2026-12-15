@@ -48,13 +48,13 @@ def split_validation_task(task_data, support_shots):
     return Subset(task_data, training_indices), Subset(task_data, validation_indices)
 
 
-def evaluate_task(method, data, task_id, seed):
+def evaluate_task(method, data, task_id, seed, **evaluation_options):
     """Use the same episodes at every snapshot without perturbing training RNGs."""
     python_state, numpy_state = random.getstate(), np.random.get_state()
     try:
         with torch.random.fork_rng():
             _set_reproducibility(seed + task_id)
-            return method.evaluate(data, task_id)
+            return method.evaluate(data, task_id, **evaluation_options)
     finally:
         random.setstate(python_state)
         np.random.set_state(numpy_state)
@@ -258,9 +258,18 @@ def run_experiment(
             transformer_scheduler=schedulers[name],
         )
         task_times[name][task_id] = time.perf_counter() - started
+        evaluation_context = {
+            "phase": "online",
+            "training_dataset": name,
+            "training_task_id": task_id,
+            "outer_step": sum(task["steps"] for task in task_order)
+            + weights_info["steps_run"],
+            "evaluation_split": config["evaluation_split"],
+        }
         online_accuracy[name][task_id] = {
             previous: evaluate_task(
-                method, testing_data[name][previous], previous, config["seed"]
+                method, testing_data[name][previous], previous, config["seed"],
+                save_dir=output_dir / name, evaluation_context=evaluation_context,
             )
             for previous in range(task_id + 1)
         }
@@ -276,8 +285,18 @@ def run_experiment(
         name = config["dataset"]
         method = methods[name]
         # Later pairs change shared weights, so every final score uses this same snapshot.
+        evaluation_context = {
+            "phase": "final",
+            "training_dataset": task_order[-1]["dataset"],
+            "training_task_id": task_order[-1]["task_id"],
+            "outer_step": sum(task["steps"] for task in task_order),
+            "evaluation_split": config["evaluation_split"],
+        }
         final_accuracy = {
-            task_id: evaluate_task(method, data, task_id, config["seed"])
+            task_id: evaluate_task(
+                method, data, task_id, config["seed"],
+                save_dir=output_dir / name, evaluation_context=evaluation_context,
+            )
             for task_id, data in enumerate(testing_data[name])
         }
         count = len(final_accuracy)
@@ -435,6 +454,7 @@ def main():
         "test_steps": int,
         "embedding_size": int,
         "n_layers": int,
+        "log_interval": int,
     }
     tuning_options = {
         "block_rows": int,

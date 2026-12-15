@@ -80,6 +80,33 @@ _METRICS_PER_TENSOR_FIELDS = (
     "clamp_frac",
 )
 
+_METRICS_LOOP_FIELDS = (
+    "task_id",
+    "step",
+    "phase",
+    "inner_step",
+    "loss",
+    "classification_loss",
+    "accuracy",
+    "lr",
+    "model_lr",
+    "window_steps",
+)
+
+_METRICS_EVALUATION_FIELDS = (
+    "phase",
+    "training_dataset",
+    "training_task_id",
+    "outer_step",
+    "evaluation_split",
+    "task_id",
+    "adaptation_updates",
+    "query_loss",
+    "query_accuracy",
+    "episodes",
+    "frozen_optimizer",
+)
+
 
 def estimate_importance(c, model, managed_names):
     weights_info = {"data": {}, "grad": {}, "score": {}}
@@ -117,7 +144,7 @@ def estimate_importance(c, model, managed_names):
 def _append_csv_rows(path, fields, rows):
     if path is None or not rows:
         return
-    write_header = not path.exists()
+    write_header = not path.exists() or path.stat().st_size == 0
     with open(path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(fields))
         if write_header:
@@ -476,7 +503,9 @@ class PROPOSED:
         updated_model_params.update(params_dict["model"])
         return output_task, updated_model_params, weights_info
 
-    def one_inner_loop(self, params_dict, batch, task_id, c, device=None):
+    def one_inner_loop(
+        self, params_dict, batch, task_id, c, device=None, *, metrics=None
+    ):
         output_task, updated_model_params, weights_info = self.get_updated_params(
             params_dict,
             batch,
@@ -486,12 +515,22 @@ class PROPOSED:
             device,
         )
         predictions = func_call(self.model, updated_model_params, batch.x_sp)
-        inner_loss = self.criterion(predictions, batch.y_sp)
+        support_loss = self.criterion(predictions, batch.y_sp)
         dummy_loss = self._task_loss(output_task, task_id)
         l2reg = l2_regularization(updated_model_params)
         inner_loss = (
-            inner_loss + self._dummy_loss_weight * dummy_loss + self._lambda_l2 * l2reg
+            support_loss + self._dummy_loss_weight * dummy_loss + self._lambda_l2 * l2reg
         )
+        if metrics is not None:
+            metrics.append(
+                {
+                    "loss": inner_loss.detach(),
+                    "classification_loss": support_loss.detach(),
+                    "accuracy": (predictions.detach().argmax(1) == batch.y_sp)
+                    .float()
+                    .mean(),
+                }
+            )
 
         parameters = [
             (group, name, parameter)
@@ -510,13 +549,13 @@ class PROPOSED:
         del updated_model_params
         return new_params_dict, weights_info, inner_loss
 
-    def inner_loop(self, batch, task_id, c, device=None):
+    def inner_loop(self, batch, task_id, c, device=None, *, metrics=None):
         new_theta, _, _ = self.one_inner_loop(
-            self.theta, batch, task_id, c, device=device
+            self.theta, batch, task_id, c, device=device, metrics=metrics
         )
         for _ in range(self._inner_steps - 2):
             new_theta, _, _ = self.one_inner_loop(
-                new_theta, batch, task_id, c, device=device
+                new_theta, batch, task_id, c, device=device, metrics=metrics
             )
         return new_theta
 
@@ -681,6 +720,8 @@ class PROPOSED:
     ):
         log_interval = int(self.config_params.get("log_interval", 500))
         checkpoint_interval = int(self.config_params.get("checkpoint_interval", 5000))
+        if log_interval < 1:
+            raise ValueError("log_interval must be positive")
 
         self.task = int(task_id)
         task_id_tensor = torch.tensor(
@@ -735,8 +776,10 @@ class PROPOSED:
             save_dir / "metrics_per_tensor.csv" if save_dir is not None else None
         )
 
-        buffered_step_rows = []
-        buffered_per_tensor_rows = []
+        metrics_loop_path = (
+            save_dir / "metrics_loop_steps.csv" if save_dir is not None else None
+        )
+        controller_path = save_dir / "controller.csv" if save_dir is not None else None
 
         # Stationarity-driven anneal-then-stop
         controller = CoherenceController(
@@ -746,7 +789,6 @@ class PROPOSED:
         )
         controller_start = self.config_params["warmup_steps"] if self.task == 0 else 0
         converged_step = None
-        controller_event_rows = []
         fit_start_time = time.perf_counter()
 
         do_cuda_sync = torch.cuda.is_available()
@@ -768,7 +810,8 @@ class PROPOSED:
             timer_accum["c"] += time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            new_theta = self.inner_loop(batch, task_id_tensor, c)
+            inner_metrics = [] if save_dir is not None else None
+            new_theta = self.inner_loop(batch, task_id_tensor, c, metrics=inner_metrics)
             _sync()
             timer_accum["inner"] += time.perf_counter() - t0
 
@@ -814,16 +857,20 @@ class PROPOSED:
                 if action is not None:
                     if action == controller.DECAY:
                         transformer_scheduler.decay()
-                    controller_event_rows.append(
-                        _controller_row(
-                            self.task,
-                            step + 1,
-                            action,
-                            controller,
-                            transformer_scheduler,
-                            current_task_steps,
-                            fit_start_time,
-                        )
+                    _append_csv_rows(
+                        controller_path,
+                        _CONTROLLER_FIELDS,
+                        [
+                            _controller_row(
+                                self.task,
+                                step + 1,
+                                action,
+                                controller,
+                                transformer_scheduler,
+                                current_task_steps,
+                                fit_start_time,
+                            )
+                        ],
                     )
                 if action == controller.DECAY:
                     print(
@@ -856,7 +903,11 @@ class PROPOSED:
             _sync()
             timer_accum["outer_bwd"] += time.perf_counter() - t0
 
-            if (step + 1) % log_interval == 0:
+            if (
+                (step + 1) % log_interval == 0
+                or step + 1 == current_task_steps
+                or converged_step is not None
+            ):
                 window_steps = (step + 1) - timer_window_start
                 step_row, per_tensor_rows, timer_ms = self._build_log_records(
                     step,
@@ -888,8 +939,40 @@ class PROPOSED:
                     if controller.last_neg_votes is not None
                     else ""
                 )
-                buffered_step_rows.append(step_row)
-                buffered_per_tensor_rows.extend(per_tensor_rows)
+                _append_csv_rows(metrics_steps_path, _METRICS_STEPS_FIELDS, [step_row])
+                _append_csv_rows(
+                    metrics_per_tensor_path, _METRICS_PER_TENSOR_FIELDS, per_tensor_rows
+                )
+                if inner_metrics is not None:
+                    loop_rows = [
+                        {
+                            "task_id": self.task,
+                            "step": step + 1,
+                            "phase": "inner",
+                            "inner_step": inner_step,
+                            **{name: value.item() for name, value in metrics.items()},
+                            "lr": self._lr_inner,
+                            "window_steps": window_steps,
+                        }
+                        for inner_step, metrics in enumerate(inner_metrics, start=1)
+                    ]
+                    loop_rows.append(
+                        {
+                            "task_id": self.task,
+                            "step": step + 1,
+                            "phase": "outer",
+                            "loss": loss.item(),
+                            "classification_loss": inner_loss.item(),
+                            "accuracy": accuracy(predictions.detach(), batch.y_qr),
+                            "lr": step_row["lr"],
+                            "model_lr": (
+                                self.model_optimizer.param_groups[0]["lr"]
+                                if self.model_optimizer is not None else ""
+                            ),
+                            "window_steps": window_steps,
+                        }
+                    )
+                    _append_csv_rows(metrics_loop_path, _METRICS_LOOP_FIELDS, loop_rows)
 
                 for k in timer_accum:
                     timer_accum[k] = 0.0
@@ -925,31 +1008,24 @@ class PROPOSED:
 
             transformer_scheduler.step()
 
-        _append_csv_rows(metrics_steps_path, _METRICS_STEPS_FIELDS, buffered_step_rows)
-        _append_csv_rows(
-            metrics_per_tensor_path,
-            _METRICS_PER_TENSOR_FIELDS,
-            buffered_per_tensor_rows,
-        )
         if save_dir is not None:
             steps_run = (
                 converged_step if converged_step is not None else current_task_steps
             )
-            controller_event_rows.append(
-                _controller_row(
-                    self.task,
-                    steps_run,
-                    "converged" if converged_step is not None else "budget_cap",
-                    controller,
-                    transformer_scheduler,
-                    current_task_steps,
-                    fit_start_time,
-                )
-            )
             _append_csv_rows(
-                save_dir / "controller.csv",
+                controller_path,
                 _CONTROLLER_FIELDS,
-                controller_event_rows,
+                [
+                    _controller_row(
+                        self.task,
+                        steps_run,
+                        "converged" if converged_step is not None else "budget_cap",
+                        controller,
+                        transformer_scheduler,
+                        current_task_steps,
+                        fit_start_time,
+                    )
+                ],
             )
 
         self.previous_tsk_score = weights_info["score"]
@@ -1059,12 +1135,42 @@ class PROPOSED:
             )
         return test_accuracy, test_loss
 
-    def evaluate(self, data, task_id, nb_test_batch=5, device=None):
+    def evaluate(
+        self, data, task_id, nb_test_batch=5, device=None, *, save_dir=None,
+        evaluation_context=None,
+    ):
         test_generator = self._batch_generator_class(data, self.config_params)
         avg_accuracy = []
+        loss_curves = []
         for _ in range(nb_test_batch):
             batch = test_generator.get_batch(device)
-            test_accuracy, _ = self.adapt_and_evaluate(batch, task_id, device)
+            test_accuracy, test_loss = self.adapt_and_evaluate(batch, task_id, device)
             avg_accuracy.append(test_accuracy)
+            loss_curves.append(test_loss)
         avg_accuracy = np.array(avg_accuracy).mean(axis=0)
+        if save_dir is not None:
+            average_loss = np.array(loss_curves).mean(axis=0)
+            frozen_optimizer = bool(
+                self.config_params.get("query_eval_mode", False)
+                or not any(
+                    parameter.requires_grad
+                    for parameter in self.transformer_model.parameters()
+                )
+            )
+            rows = [
+                {
+                    "phase": "evaluation",
+                    **(evaluation_context or {}),
+                    "task_id": task_id,
+                    "adaptation_updates": step,
+                    "query_loss": loss,
+                    "query_accuracy": score,
+                    "episodes": nb_test_batch,
+                    "frozen_optimizer": frozen_optimizer,
+                }
+                for step, (score, loss) in enumerate(zip(avg_accuracy, average_loss))
+            ]
+            _append_csv_rows(
+                save_dir / "evaluation_steps.csv", _METRICS_EVALUATION_FIELDS, rows
+            )
         return avg_accuracy[-1]

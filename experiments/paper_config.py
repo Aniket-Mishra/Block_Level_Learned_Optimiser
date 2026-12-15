@@ -69,7 +69,7 @@ def make_paper_config(dataset_name, settings, seed, variant="base"):
         raise ValueError(f"embedding_size must be a positive multiple of {num_heads}")
     if settings["n_layers"] < 1 or settings["steps"] < 1 or settings["test_steps"] < 1:
         raise ValueError("n_layers, steps and test_steps must be positive")
-    for key in ("max_tasks", "block_rows"):
+    for key in ("max_tasks", "block_rows", "log_interval"):
         if settings.get(key) is not None and settings[key] < 1:
             raise ValueError(f"{key} must be positive")
     for key in ("lr", "lr_inner", "lr_transformer", "clamping_transformer"):
@@ -105,7 +105,7 @@ def make_paper_config(dataset_name, settings, seed, variant="base"):
         "ema_beta": BASE_CONFIG["ema_beta"],
         "use_controller": False,
         "query_eval_mode": True,
-        "log_interval": min(100, settings["steps"]),
+        "log_interval": settings.get("log_interval", min(100, settings["steps"])),
         "checkpoint_interval": 0,
         **PAPER_VARIANTS[variant],
     }
