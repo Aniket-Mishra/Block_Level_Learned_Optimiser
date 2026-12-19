@@ -206,11 +206,14 @@ def test_final_test_cannot_be_used_for_configuration_sweeps(monkeypatch):
     assert error.value.code == 2
 
 
-def test_tuning_array_runs_one_resolved_configuration(monkeypatch, tmp_path):
+@pytest.mark.parametrize("profile_phase_timing", [True, False])
+def test_tuning_array_runs_one_resolved_configuration(monkeypatch, tmp_path, profile_phase_timing):
     arguments = [
         "run_paper.py", "--sweep", "tune", "--run-index", "5",
         "--datasets", "cifar100_vit", "--seeds", "0", "42",
         "--max-tasks", "2", "--steps", "500", "--output-dir", str(tmp_path),
+        "--log-interval", "7",
+        "--profile-phase-timing" if profile_phase_timing else "--no-profile-phase-timing",
         "--lr-transformer", "3e-5", "1e-4", "3e-4",
     ]
     monkeypatch.setattr(sys, "argv", arguments)
@@ -228,6 +231,8 @@ def test_tuning_array_runs_one_resolved_configuration(monkeypatch, tmp_path):
     assert config["lr_transformer"] == pytest.approx(3e-4)
     assert config["block_rows"] == 1
     assert config["max_tasks"] == 2 and config["steps"] == 500
+    assert config["log_interval"] == 7
+    assert config["profile_phase_timing"] is profile_phase_timing
     assert directory == tmp_path / "shared_base_w16_d2_lr_transformer_0.0003" / "seed42"
 
 
@@ -237,6 +242,7 @@ def test_tuning_array_runs_one_resolved_configuration(monkeypatch, tmp_path):
         ["--sweep", "tune"],
         ["--sweep", "tune", "--lr", "0.01", "0.001", "--block-rows", "1", "2"],
         ["--transfer-from", "checkpoint.pth", "--block-rows", "2"],
+        ["--log-interval", "0"],
     ],
 )
 def test_sweep_rejects_ambiguous_or_ignored_overrides(monkeypatch, arguments):
@@ -255,7 +261,8 @@ def test_shared_and_separate_training_checkpoint_and_frozen_transfer(
     def small_resnet(*, weights):
         encoder_weights.append(weights)
         return nn.Sequential(
-            nn.AdaptiveAvgPool2d(1), nn.Conv2d(3, 512, 1), nn.Identity()
+            nn.AdaptiveAvgPool2d(1), nn.Conv2d(3, 512, 1),
+            nn.BatchNorm2d(512), nn.Dropout(0.5), nn.Identity(),
         )
 
     def synthetic_data(config):
@@ -323,8 +330,29 @@ def test_shared_and_separate_training_checkpoint_and_frozen_transfer(
                 row["trainable_optimizer_params"] + row["frozen_optimizer_params"]
             )
             assert row["block_count"] + 1 == row["seq_len"]
+            assert row["profiled_training_steps"] == row["outer_steps"] == 2
+            assert row["training_steps_per_second"] > 0
+            assert row["training_step_unit"] == "outer_update"
+            with open(row["resource_metrics_csv"], newline="") as source:
+                resources = list(csv.DictReader(source))
+            assert [(sample["event"], sample["step"]) for sample in resources] == [
+                ("start", "0"), ("end", "1"), ("start", "0"), ("end", "1"),
+            ]
+            assert all(sample["gpu_peak_scope"] == "run" for sample in resources)
         assert list(directory.rglob("*.pth")) == [directory / "checkpoint.pth"]
         checkpoint = torch.load(directory / "checkpoint.pth", weights_only=True)
+        with (directory / "splitmnist" / "evaluation_steps.csv").open(newline="") as source:
+            curves = list(csv.DictReader(source))
+        assert [(row["phase"], row["outer_step"], row["task_id"], row["adaptation_updates"])
+                for row in curves] == [
+            ("online", "1", "0", "0"), ("online", "1", "0", "1"),
+            ("online", "3", "0", "0"), ("online", "3", "0", "1"),
+            ("online", "3", "1", "0"), ("online", "3", "1", "1"),
+            ("final", "4", "0", "0"), ("final", "4", "0", "1"),
+            ("final", "4", "1", "0"), ("final", "4", "1", "1"),
+        ]
+        assert all(row["evaluation_split"] == "validation" for row in curves)
+        assert curves[-1]["training_dataset"] == "cifar100"
         assert [task["dataset"] for task in checkpoint["task_order"]] == [
             "splitmnist",
             "cifar100",
@@ -354,18 +382,47 @@ def test_shared_and_separate_training_checkpoint_and_frozen_transfer(
     target = {
         **configs[0],
         "dataset": "cifar100_resnet",
+        "base_dataset": "cifar100",
+        "model_class": "ThreeConvNetSimple",
+        "input_size": 32,
         "input_dim": 3,
         "features_dim": 6,
         "max_tasks": 1,
         "block_rows": 1,
+        "profile_phase_timing": False,
     }
     encoder_initializations = len(encoder_weights)
-    run_paper.run_experiment([target], tmp_path / "transfer", transfer_from=source_path)
+    from block_level_learned_optimization.trainer import PROPOSED
+
+    fit = PROPOSED.fit
+    frozen_calls = []
+
+    def fit_frozen(method, *arguments, **options):
+        assert not method.theta["transformer"]
+        assert all(not parameter.requires_grad for parameter in method.transformer_model.parameters())
+        assert all(not module.training for module in method.transformer_model.modules())
+        before = {name: value.clone() for name, value in method.model.state_dict().items()}
+        result = fit(method, *arguments, **options)
+        torch.testing.assert_close(
+            method.transformer_model.state_dict(), source["transformers"]["shared"]["state_dict"],
+            rtol=0, atol=0,
+        )
+        assert not method.transformer_optimizer.state
+        assert not torch.equal(before["conv1.weight"], method.model.conv1.weight)
+        assert not torch.equal(before["last.weight"], method.model.last.weight)
+        frozen_calls.append(method)
+        return result
+
+    with monkeypatch.context() as context:
+        context.setattr(PROPOSED, "fit", fit_frozen)
+        run_paper.run_experiment([target], tmp_path / "transfer", transfer_from=source_path)
+    assert len(frozen_calls) == 1
     assert encoder_weights[encoder_initializations:] == [None]
     transferred = torch.load(
         tmp_path / "transfer" / "checkpoint.pth", weights_only=True
     )
     assert transferred["configs"][0]["block_rows"] == 2
+    assert transferred["configs"][0]["profile_phase_timing"] is False
     torch.testing.assert_close(
         source["transformers"]["shared"]["state_dict"],
         transferred["transformers"]["shared"]["state_dict"],

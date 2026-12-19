@@ -19,7 +19,7 @@ from methods import PROPOSED
 from models import base_models, task_encoder_models
 from models.base_models import resolve_training_layer_tokens
 from models.transformer_models import TransformerModel
-from profiler import Profiler
+from profiler import profile_task, throughput_summary
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -319,6 +319,7 @@ def _profile_summary(task_profiles, seed=0):
         summary[f"{prefix}_mean_ci_low"] = round(ci["ci_low"], 2)
         summary[f"{prefix}_mean_ci_high"] = round(ci["ci_high"], 2)
         summary[f"{prefix}_mean_std_err"] = round(ci["std_err"], 2)
+    summary.update(throughput_summary(task_profiles))
     return summary
 
 
@@ -460,9 +461,10 @@ def handler(args):
         print(f"Task idx: {task_idx}")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device, save_dir) as p:
             method, weights_info = method.fit(
-                train_datasets[task_idx], task_idx, save_dir=save_dir
+                train_datasets[task_idx], task_idx, save_dir=save_dir,
+                step_callback=p.step,
             )
         task_profiles[task_idx] = p.result.summary()
         converged_steps[int(task_idx)] = weights_info.get("converged_step")

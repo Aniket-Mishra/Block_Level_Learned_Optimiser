@@ -23,7 +23,7 @@ from exp_runner_1_1_fn_setup import (
     _set_reproducibility,
 )
 from paper_config import MODEL_KEYS, PAPER_CONFIG, PAPER_VARIANTS, make_paper_config
-from profiler import read_gpu_peak_mb, reset_gpu_stats
+from profiler import profile_task, read_gpu_peak_mb, reset_gpu_stats, throughput_summary
 
 from block_level_learned_optimization.training_utils import CustomLRScheduler
 
@@ -164,6 +164,7 @@ def run_experiment(
             "test_steps",
             "max_tasks",
             "log_interval",
+            "profile_phase_timing",
             "checkpoint_interval",
             "k",
             "query_eval_mode",
@@ -211,7 +212,7 @@ def run_experiment(
             reset_gpu_stats()
     run_started = time.perf_counter()
     methods, schedulers = build_methods(configs, share_transformer, transformer_state)
-    training_data, testing_data, online_accuracy, task_times = {}, {}, {}, {}
+    training_data, testing_data, online_accuracy, task_profiles = {}, {}, {}, {}
     for config in configs:
         name = config["dataset"]
         _set_reproducibility(config["seed"])
@@ -224,7 +225,8 @@ def run_experiment(
         testing_data[name] = (
             testing[:count] if final_test else [data for _, data in splits]
         )
-        online_accuracy[name], task_times[name] = {}, {}
+        online_accuracy[name] = {}
+        task_profiles[name] = {}
         directory = output_dir / name
         directory.mkdir()
         (directory / "task_labels.json").write_text(json.dumps(labels[:count]))
@@ -249,15 +251,16 @@ def run_experiment(
             continue
         method = methods[name]
         print(f"Training {name}, task {task_id}")
-        started = time.perf_counter()
-        _, weights_info = method.fit(
-            training_data[name][task_id],
-            task_id,
-            save_dir=output_dir / name,
-            print_output=False,
-            transformer_scheduler=schedulers[name],
-        )
-        task_times[name][task_id] = time.perf_counter() - started
+        with profile_task(config, task_id, device, output_dir / name, reset_peaks=False) as profile:
+            _, weights_info = method.fit(
+                training_data[name][task_id],
+                task_id,
+                save_dir=output_dir / name,
+                print_output=False,
+                transformer_scheduler=schedulers[name],
+                step_callback=profile.step,
+            )
+        task_profiles[name][task_id] = profile.result.summary()
         evaluation_context = {
             "phase": "online",
             "training_dataset": name,
@@ -359,7 +362,8 @@ def run_experiment(
                     else None
                 ),
                 "BWT_final_mean": backward_transfer,
-                "fit_time_s": sum(task_times[name].values()),
+                "fit_time_s": sum(profile["time_s"] for profile in task_profiles[name].values()),
+                **throughput_summary(task_profiles[name]),
                 "transfer_from": str(transfer_from) if transfer_from else "",
                 "base_model_params": base_parameters,
                 "managed_params": method.base_model_train_scope["selected_total_parameters"],
@@ -444,6 +448,10 @@ def main():
         "--run-index", type=int, help="Run one zero-based entry from --dry-run"
     )
     parser.add_argument("--require-cuda", action="store_true")
+    parser.add_argument(
+        "--profile-phase-timing", action=argparse.BooleanOptionalAction,
+        help="Time individual training phases with CUDA synchronization (default: enabled)",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--final-test", action="store_true")
@@ -531,6 +539,8 @@ def main():
         }
     )
     settings.update({setting: values[0] for setting, values in tuning_values.items()})
+    if arguments.profile_phase_timing is not None:
+        settings["profile_phase_timing"] = arguments.profile_phase_timing
     if arguments.datasets:
         settings["datasets"] = arguments.datasets
     if arguments.seeds:

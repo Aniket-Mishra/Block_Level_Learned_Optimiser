@@ -26,7 +26,7 @@ from exp_runner_1_1_fn_setup import (
     _update_task_scores,
     base_dataset_name,
 )
-from profiler import Profiler
+from profiler import profile_task
 
 
 def find_incomplete_runs(output_directory):
@@ -476,9 +476,10 @@ def resume(run_path):
 
     for task_index in remaining_tasks:
         print(f"Task {task_index}")
-        with Profiler(label=f"task_{task_index}") as profile:
+        with profile_task(config, task_index, device, task_directory) as profile:
             method, weights_info = method.fit(
-                train_datasets[task_index], task_index, save_dir=task_directory
+                train_datasets[task_index], task_index, save_dir=task_directory,
+                step_callback=profile.step,
             )
         task_profiles[task_index] = profile.result.summary()
         save_task_profiles(task_profiles, task_directory)

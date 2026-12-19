@@ -612,7 +612,8 @@ class PROPOSED:
         """Snapshots scalars and per-tensor stats into CSV-ready dict rows."""
         current_lr = self.transformer_optimizer.param_groups[0]["lr"]
         timer_ms = {k: 1000 * v / window_steps for k, v in timer_accum.items()}
-        timer_ms["total"] = sum(timer_ms.values())
+        if timer_ms:
+            timer_ms["total"] = sum(timer_ms.values())
 
         step_row = {
             "task_id": int(self.task),
@@ -628,11 +629,11 @@ class PROPOSED:
             ),
             "meta_grad_dead_frac_mean": meta_grad_dead_frac_mean,
             "meta_grad_norm": meta_grad_norm,
-            "ms_per_step_c": timer_ms["c"],
-            "ms_per_step_inner": timer_ms["inner"],
-            "ms_per_step_outer_fwd": timer_ms["outer_fwd"],
-            "ms_per_step_outer_bwd": timer_ms["outer_bwd"],
-            "ms_per_step_total": timer_ms["total"],
+            "ms_per_step_c": timer_ms.get("c"),
+            "ms_per_step_inner": timer_ms.get("inner"),
+            "ms_per_step_outer_fwd": timer_ms.get("outer_fwd"),
+            "ms_per_step_outer_bwd": timer_ms.get("outer_bwd"),
+            "ms_per_step_total": timer_ms.get("total"),
         }
 
         per_tensor_rows = []
@@ -697,6 +698,8 @@ class PROPOSED:
                 for r in per_tensor_rows
             ]
             print("  per-tensor: " + " | ".join(parts))
+        if not timer_ms:
+            return
         print(
             "  timer (last {} steps, avg ms/step): "
             "c+batch={:.2f}, inner={:.2f}, outer_fwd={:.2f}, "
@@ -717,6 +720,7 @@ class PROPOSED:
         save_dir=None,
         print_output=True,
         transformer_scheduler=None,
+        step_callback=None,
     ):
         log_interval = int(self.config_params.get("log_interval", 500))
         checkpoint_interval = int(self.config_params.get("checkpoint_interval", 5000))
@@ -761,12 +765,11 @@ class PROPOSED:
 
         batch_generator = self._batch_generator_class(data, self.config_params)
 
-        timer_accum = {
-            "c": 0.0,
-            "inner": 0.0,
-            "outer_fwd": 0.0,
-            "outer_bwd": 0.0,
-        }
+        profile_phase_timing = self.config_params.get("profile_phase_timing", True)
+        timer_accum = (
+            dict.fromkeys(("c", "inner", "outer_fwd", "outer_bwd"), 0.0)
+            if profile_phase_timing else {}
+        )
         timer_window_start = 0
 
         metrics_steps_path = (
@@ -791,31 +794,34 @@ class PROPOSED:
         converged_step = None
         fit_start_time = time.perf_counter()
 
-        do_cuda_sync = torch.cuda.is_available()
-
-        def _sync():
-            if do_cuda_sync:
-                torch.cuda.synchronize()
+        def phase_time():
+            if task_id_tensor.is_cuda:
+                torch.cuda.synchronize(task_id_tensor.device)
+            return time.perf_counter()
 
         for step in range(current_task_steps):
-            _sync()
-            t0 = time.perf_counter()
+            log_step = (step + 1) % log_interval == 0 or step + 1 == current_task_steps
+            if profile_phase_timing:
+                phase_started = phase_time()
             c, c_value = self.compute_c(step, tot_steps=current_task_steps)
             batch = batch_generator.get_batch()
             # Refresh the per-task |grad| EMA once per outer step, the running
             # sum is only updated at the task boundary.
             if self._use_ema:
                 self._update_ema(batch, self.theta, self.model)
-            _sync()
-            timer_accum["c"] += time.perf_counter() - t0
+            if profile_phase_timing:
+                timer_accum["c"] += phase_time() - phase_started
+                phase_started = time.perf_counter()
 
-            t0 = time.perf_counter()
-            inner_metrics = [] if save_dir is not None else None
+            collect_metrics = save_dir is not None and (
+                log_step or self.config_params.get("use_controller", True)
+            )
+            inner_metrics = [] if collect_metrics else None
             new_theta = self.inner_loop(batch, task_id_tensor, c, metrics=inner_metrics)
-            _sync()
-            timer_accum["inner"] += time.perf_counter() - t0
+            if profile_phase_timing:
+                timer_accum["inner"] += phase_time() - phase_started
+                phase_started = time.perf_counter()
 
-            t0 = time.perf_counter()
             output_task, updated_model_params, weights_info = self.get_updated_params(
                 new_theta, batch, c
             )
@@ -834,10 +840,10 @@ class PROPOSED:
                 raise FloatingPointError(
                     f"Non-finite outer loss at task {self.task}, step {step + 1}"
                 )
-            _sync()
-            timer_accum["outer_fwd"] += time.perf_counter() - t0
+            if profile_phase_timing:
+                timer_accum["outer_fwd"] += phase_time() - phase_started
+                phase_started = time.perf_counter()
 
-            t0 = time.perf_counter()
             if self.model_optimizer is not None:
                 self.model_optimizer.zero_grad()
             self.transformer_optimizer.zero_grad()
@@ -900,14 +906,10 @@ class PROPOSED:
             if self.model_optimizer is not None:
                 self.model_optimizer.step()
             self.transformer_optimizer.step()
-            _sync()
-            timer_accum["outer_bwd"] += time.perf_counter() - t0
+            if profile_phase_timing:
+                timer_accum["outer_bwd"] += phase_time() - phase_started
 
-            if (
-                (step + 1) % log_interval == 0
-                or step + 1 == current_task_steps
-                or converged_step is not None
-            ):
+            if log_step or converged_step is not None:
                 window_steps = (step + 1) - timer_window_start
                 step_row, per_tensor_rows, timer_ms = self._build_log_records(
                     step,
@@ -961,8 +963,8 @@ class PROPOSED:
                             "task_id": self.task,
                             "step": step + 1,
                             "phase": "outer",
-                            "loss": loss.item(),
-                            "classification_loss": inner_loss.item(),
+                            "loss": step_row["loss"],
+                            "classification_loss": step_row["inner_loss"],
                             "accuracy": accuracy(predictions.detach(), batch.y_qr),
                             "lr": step_row["lr"],
                             "model_lr": (
@@ -1002,6 +1004,9 @@ class PROPOSED:
                     save_dir
                     / f"model_checkpoint_task{int(self.task)}_step{step + 1}.pth",
                 )
+
+            if step_callback is not None:
+                step_callback(len(batch.x_sp) + len(batch.x_qr))
 
             if converged_step is not None:
                 break

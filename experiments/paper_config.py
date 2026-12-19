@@ -13,6 +13,7 @@ PAPER_CONFIG = {
     "seeds": [0, 42, 67],
     "steps": 1000,
     "test_steps": 10,
+    "profile_phase_timing": True,
     "embedding_size": 16,
     "n_layers": 2,
     "block_rows": DEFAULT_BLOCK_ROWS,
