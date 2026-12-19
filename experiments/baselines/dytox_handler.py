@@ -26,7 +26,7 @@ from baselines.baseline_handler import (
     with_image_transform,
 )
 from baselines.dytox_model import DyToxModel
-from profiler import Profiler
+from profiler import profile_task
 
 
 EXEMPLARS_PER_CLASS = 20
@@ -90,7 +90,10 @@ def select_exemplars(model, task_data, batch_size, device):
     return indices
 
 
-def train_stage(model, task_data, epochs, batch_size, learning_rate, *, teacher=None, finetune=False):
+def train_stage(
+    model, task_data, epochs, batch_size, learning_rate, *, teacher=None,
+    finetune=False, step_callback=None,
+):
     model.train()
     if finetune:
         model.requires_grad_(True)
@@ -133,6 +136,8 @@ def train_stage(model, task_data, epochs, batch_size, learning_rate, *, teacher=
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
+            if step_callback is not None:
+                step_callback(len(images))
 
 
 def image_transforms(cifar):
@@ -186,10 +191,10 @@ def handler(args):
         epochs = base_epochs + (warmup_epochs if task_index == 0 else 0)
         print(f"DyTox task {task_index + 1}/{n_tasks}, {epochs} training epochs")
 
-        with Profiler(label=f"task_{task_index}") as profile:
+        with profile_task(config, task_index, device) as profile:
             train_stage(
                 model, ConcatDataset([training_data, *memory]), epochs,
-                batch_size, learning_rate, teacher=teacher,
+                batch_size, learning_rate, teacher=teacher, step_callback=profile.step,
             )
             del teacher
             herd_data = with_image_transform(task_data, eval_transform)
@@ -198,7 +203,7 @@ def handler(args):
             if task_index > 0:
                 train_stage(
                     model, ConcatDataset(memory), FINETUNING_EPOCHS,
-                    batch_size, 5e-5 * rate_scale, finetune=True,
+                    batch_size, 5e-5 * rate_scale, finetune=True, step_callback=profile.step,
                 )
         task_profiles[task_index] = profile.result.summary()
         previous_tasks_acc[task_index] = evaluate_on_tasks(

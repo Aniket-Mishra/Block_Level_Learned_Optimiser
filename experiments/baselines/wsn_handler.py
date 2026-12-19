@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader
 
 import utils
 from models import base_models
-from profiler import Profiler
+from profiler import profile_task
 from baselines.baseline_handler import (
     load_split_datasets,
     build_results_row,
@@ -67,7 +67,7 @@ def zero_consolidated_grads(model, consolidated_mask):
 
 
 def train_one_epoch(model, train_ds, optimizer, criterion, device,
-                    batch_size, scores, sparsity, consolidated_mask, task_idx):
+                    batch_size, scores, sparsity, consolidated_mask, task_idx, step_callback=None):
     model.train()
     loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
@@ -87,6 +87,8 @@ def train_one_epoch(model, train_ds, optimizer, criterion, device,
         loss.backward()
         zero_consolidated_grads(model, consolidated_mask)
         optimizer.step()
+        if step_callback is not None:
+            step_callback(len(x))
 
 
 @torch.no_grad()
@@ -165,12 +167,12 @@ def handler(args):
         print(f"Task {task_idx}/{n_tasks} (epochs={epochs_this_task})")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device) as p:
             for epoch in tqdm(range(epochs_this_task), desc=f"task {task_idx}", leave=False):
                 train_one_epoch(
                     model, train_datasets[task_idx], optimizer,
                     criterion, device, config["train_mb_size"],
-                    scores, sparsity, consolidated_mask, task_idx,
+                    scores, sparsity, consolidated_mask, task_idx, step_callback=p.step,
                 )
             task_mask = compute_task_mask(scores, sparsity)
             per_task_masks[task_idx] = task_mask

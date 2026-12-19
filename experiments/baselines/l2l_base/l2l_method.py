@@ -149,7 +149,7 @@ class PROPOSED:
             new_theta, _, _ = self.one_inner_loop(new_theta, batch, task_id, c, device=device)
         return new_theta
 
-    def fit(self, data, task_id, save_dir=None, print_output=True):
+    def fit(self, data, task_id, save_dir=None, print_output=True, *, step_callback=None):
         self.task = task_id
         task_id = torch.tensor(task_id, dtype=torch.float).to(self.config_params['device'])
 
@@ -201,6 +201,8 @@ class PROPOSED:
                     }, save_dir/f'model_checkpoint_step_{step+1}.pth')
 
             transformer_scheduler.step()
+            if step_callback is not None:
+                step_callback(len(batch.x_sp) + len(batch.x_qr))
 
         self.previous_tsk_score = weights_info['score']
         return self, weights_info

@@ -19,7 +19,7 @@ import torch.nn as nn
 
 import utils
 from models import base_models
-from profiler import Profiler
+from profiler import profile_task
 from baselines.baseline_handler import (
     load_split_datasets,
     apply_pred_strategy,
@@ -121,10 +121,10 @@ def handler(args):
         print(f"Task {task_idx}/{n_tasks} (steps={task_steps})")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device) as p:
             method.fit(
                 train_datasets[task_idx], task_idx,
-                save_dir=None, print_output=False,
+                save_dir=None, print_output=False, step_callback=p.step,
             )
         task_profiles[task_idx] = p.result.summary()
 

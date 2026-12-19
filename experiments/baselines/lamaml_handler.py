@@ -27,7 +27,7 @@ from torch.utils.data import DataLoader
 
 import utils
 from models import base_models
-from profiler import Profiler
+from profiler import profile_task
 from baselines.baseline_handler import (
     base_dataset_name,
     load_split_datasets,
@@ -106,7 +106,7 @@ class LaMAMLTrainer:
             )
         }
 
-    def observe(self, x, y, task_idx):
+    def observe(self, x, y, task_idx, step_callback=None):
         self.model.train()
         for _ in range(self.config["glances"]):
             perm = torch.randperm(x.size(0), device=x.device)
@@ -140,11 +140,13 @@ class LaMAMLTrainer:
                 for weight, alpha in zip(self.weights.values(), self.alpha_lr):
                     if weight.grad is not None:
                         weight.sub_(alpha.relu() * weight.grad)
+            if step_callback is not None:
+                step_callback(len(x))
 
         self.memory.push(x, y, task_idx)
         return loss.item()
 
-    def train_on_task(self, train_ds, task_idx, n_epochs, batch_size):
+    def train_on_task(self, train_ds, task_idx, n_epochs, batch_size, step_callback=None):
         loader = DataLoader(
             train_ds, batch_size=batch_size, shuffle=True,
             num_workers=0, pin_memory=True,
@@ -152,7 +154,7 @@ class LaMAMLTrainer:
         for epoch in tqdm(range(n_epochs), desc="  epochs", leave=False):
             for x, y in loader:
                 x, y = x.to(self.device), y.to(self.device)
-                self.observe(x, y, task_idx)
+                self.observe(x, y, task_idx, step_callback=step_callback)
 
 
 def handler(args):
@@ -197,12 +199,13 @@ def handler(args):
         print(f"Task {task_idx}/{n_tasks} (epochs={epochs_this_task})")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device) as p:
             trainer.train_on_task(
                 train_datasets[task_idx],
                 task_idx,
                 n_epochs=epochs_this_task,
                 batch_size=config["train_mb_size"],
+                step_callback=p.step,
             )
         task_profiles[task_idx] = p.result.summary()
 

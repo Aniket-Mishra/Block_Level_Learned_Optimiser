@@ -23,7 +23,7 @@ import torch.nn as nn
 
 import utils
 from models import base_models
-from profiler import Profiler
+from profiler import profile_task
 from baselines.baseline_handler import (
     load_split_datasets,
     base_dataset_name,
@@ -80,7 +80,7 @@ def masked_cross_entropy(logits, targets, allowed_classes):
 
 
 def train_one_epoch(model, train_ds, optimizer, adam_optimizer, device,
-                    batch_size, seen_classes, buffer):
+                    batch_size, seen_classes, buffer, step_callback=None):
     model.train()
     loader = torch.utils.data.DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
@@ -113,6 +113,8 @@ def train_one_epoch(model, train_ds, optimizer, adam_optimizer, device,
             adam_optimizer.step()
 
         buffer.push(x, y)
+        if step_callback is not None:
+            step_callback(len(x))
 
 
 def handler(args):
@@ -170,12 +172,12 @@ def handler(args):
         print(f"Task {task_idx}/{n_tasks} (epochs={epochs_this_task})")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device) as p:
             for epoch in tqdm(range(epochs_this_task), desc=f"task {task_idx}", leave=False):
                 train_one_epoch(
                     model, train_datasets[task_idx], optimizer,
                     adam_optimizer, device, config["train_mb_size"],
-                    seen_classes, buffer,
+                    seen_classes, buffer, step_callback=p.step,
                 )
 
         task_profiles[task_idx] = p.result.summary()

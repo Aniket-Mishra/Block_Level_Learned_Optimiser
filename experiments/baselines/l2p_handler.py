@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 from torchvision import transforms
 
 import utils
-from profiler import Profiler
+from profiler import profile_task
 from baselines.baseline_handler import (
     load_split_datasets,
     with_image_transform,
@@ -104,7 +104,7 @@ class L2PModel(nn.Module):
 
 
 def train_one_epoch(l2p_model, train_ds, optimizer, device, batch_size,
-                    pull_weight, current_classes):
+                    pull_weight, current_classes, step_callback=None):
     l2p_model.train()
     l2p_model.backbone.eval()
     loader = DataLoader(
@@ -123,6 +123,8 @@ def train_one_epoch(l2p_model, train_ds, optimizer, device, batch_size,
         loss.backward()
         nn.utils.clip_grad_norm_(optimizer.param_groups[0]["params"], 1.0)
         optimizer.step()
+        if step_callback is not None:
+            step_callback(len(x))
 
 
 # Local evaluators: the model returns (logits, sim_loss) tuples, which the
@@ -246,11 +248,12 @@ def handler(args):
         print(f"Task {task_idx}/{n_tasks} (epochs={epochs_this_task})")
         task_start = time.time()
 
-        with Profiler(label=f"task_{task_idx}") as p:
+        with profile_task(config, task_idx, device) as p:
             for epoch in tqdm(range(epochs_this_task), desc=f"task {task_idx}", leave=False):
                 train_one_epoch(
                     l2p_model, train_datasets[task_idx], optimizer,
                     device, config["train_mb_size"], pull_weight, task_labels[task_idx],
+                    step_callback=p.step,
                 )
 
         task_profiles[task_idx] = p.result.summary()

@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Subset
 import dataset
 import utils
 from models.base_models import resolve_training_layer_tokens
+from profiler import throughput_summary
 
 
 def base_dataset_name(config):
@@ -269,6 +270,7 @@ def profile_summary(task_profiles):
         **stats(gpu_res, "gpu_peak_reserved_mb"),
         **stats(cpu_delta, "cpu_delta_mb"),
         **stats(time_s, "fit_time_s"),
+        **throughput_summary(task_profiles),
     }
 
 
