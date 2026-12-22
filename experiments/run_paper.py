@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch.utils.data import Subset
 import utils
-from exp_runner_1_1_config import DATASET_CONFIGS
+from exp_runner_1_1_config import DATASET_CONFIGS, create_run_directory
 from exp_runner_1_1_fn_setup import (
     _init_method,
     _load_data,
@@ -575,9 +575,6 @@ def main():
             parser.error(f"--run-index must be between 0 and {len(runs) - 1}")
         run_indices = (arguments.run_index,)
 
-    output_root = arguments.output_dir or Path("outputs") / (
-        f"paper_{arguments.sweep}" if arguments.sweep else "paper"
-    )
     device, _ = utils.set_device()
     if arguments.require_cuda and not arguments.dry_run and device.type != "cuda":
         parser.error(
@@ -586,6 +583,7 @@ def main():
     if device.type == "cuda" and not arguments.dry_run:
         properties = torch.cuda.get_device_properties(device)
         print(f"CUDA device {properties.name}, {properties.total_memory / 1024**3:.2f} GiB")
+    output_root = arguments.output_dir
     torch.set_num_threads(1)
     mode = "shared" if settings["share_transformer"] else "separate"
     if arguments.transfer_from:
@@ -608,6 +606,8 @@ def main():
             ]
         except ValueError as error:
             parser.error(str(error))
+        if output_root is None:
+            output_root = create_run_directory(dry_run=arguments.dry_run)
         run_name = mode
         if arguments.transfer_from is None:
             width, depth = run_settings["embedding_size"], run_settings["n_layers"]

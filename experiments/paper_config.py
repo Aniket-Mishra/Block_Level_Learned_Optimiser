@@ -40,6 +40,13 @@ _PILOT_BUDGET = {"seeds": [0], "max_tasks": 3}
 PAPER_PLANS = {
     "shared": {**_PILOT_BUDGET, "share_transformer": True},
     "separate": {**_PILOT_BUDGET, "share_transformer": False},
+    "shared_three_models": {
+        "share_transformer": True,
+        "datasets": ["splitmnist", "cifar100_vit", "cifar100_resnet"],
+        "seeds": [0],
+        "max_tasks": 3,
+        "steps": 3000,
+    },
 }
 
 MODEL_KEYS = (

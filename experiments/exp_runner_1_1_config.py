@@ -1,10 +1,20 @@
 import warnings
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
-DEFAULT_OUTPUT_DIR = "/projects/prjs2027/final_thesis_outputs/31_final_runs"
+# DEFAULT_OUTPUT_DIR = "/projects/prjs2027/final_thesis_outputs/31_final_runs"
 # DEFAULT_OUTPUT_DIR = "/projects/prjs2027/final_thesis_outputs/31_final_big_models_seed42"
 # DEFAULT_OUTPUT_DIR = "/projects/prjs2027/final_thesis_outputs/31_imagenet_memory_usage"
 # DEFAULT_OUTPUT_DIR = "/projects/prjs2027/test_blocks_final/31_check_blocksize_resnet_vit"
+DEFAULT_OUTPUT_DIR = "/projects/prjs2027/thesis_extension/dec_2026_runs"
+
+
+def create_run_directory(*, dry_run=False):
+    directory = Path(DEFAULT_OUTPUT_DIR) / datetime.now().strftime("%d%m%y_%H%M%S")
+    if not dry_run:
+        directory.mkdir(parents=True, exist_ok=False)
+    return directory
 
 
 DEFAULT_STEPS = {
