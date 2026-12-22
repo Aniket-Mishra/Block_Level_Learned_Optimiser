@@ -1,4 +1,4 @@
-"""Edit PAPER_CONFIG for paper runs. Thesis settings remain in their original file."""
+"""Paper experiment defaults and named plan overrides."""
 
 import math
 
@@ -7,12 +7,15 @@ from exp_runner_1_1_config import BASE_CONFIG, DATASET_CONFIGS, VARIANTS
 from block_level_learned_optimization.parameter_scope import DEFAULT_BLOCK_ROWS
 
 
+DEFAULT_LOG_INTERVAL = 100
+
 PAPER_CONFIG = {
     "share_transformer": True,
     "datasets": ["splitmnist", "cifar100_vit"],
     "seeds": [0, 42, 67],
     "steps": 1000,
     "test_steps": 10,
+    "log_interval": DEFAULT_LOG_INTERVAL,
     "profile_phase_timing": True,
     "embedding_size": 16,
     "n_layers": 2,
@@ -31,6 +34,12 @@ PAPER_CONFIG = {
     "top_K": 1.0,
     "importance_eps": 0.0,
     "dummy_loss_weight": 0.0,
+}
+
+_PILOT_BUDGET = {"seeds": [0], "max_tasks": 3}
+PAPER_PLANS = {
+    "shared": {**_PILOT_BUDGET, "share_transformer": True},
+    "separate": {**_PILOT_BUDGET, "share_transformer": False},
 }
 
 MODEL_KEYS = (
@@ -106,7 +115,9 @@ def make_paper_config(dataset_name, settings, seed, variant="base"):
         "ema_beta": BASE_CONFIG["ema_beta"],
         "use_controller": False,
         "query_eval_mode": True,
-        "log_interval": settings.get("log_interval", min(100, settings["steps"])),
+        "log_interval": settings.get(
+            "log_interval", min(DEFAULT_LOG_INTERVAL, settings["steps"])
+        ),
         "checkpoint_interval": 0,
         **PAPER_VARIANTS[variant],
     }

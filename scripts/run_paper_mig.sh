@@ -24,4 +24,4 @@ fi
 
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 exec "$python_executable" -u experiments/run_paper.py \
-    --seeds 0 --max-tasks 3 --require-cuda "$@"
+    --plan shared --require-cuda "$@"

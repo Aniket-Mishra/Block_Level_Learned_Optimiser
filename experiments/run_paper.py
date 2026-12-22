@@ -22,7 +22,13 @@ from exp_runner_1_1_fn_setup import (
     _scalability_metrics,
     _set_reproducibility,
 )
-from paper_config import MODEL_KEYS, PAPER_CONFIG, PAPER_VARIANTS, make_paper_config
+from paper_config import (
+    MODEL_KEYS,
+    PAPER_CONFIG,
+    PAPER_PLANS,
+    PAPER_VARIANTS,
+    make_paper_config,
+)
 from profiler import profile_task, read_gpu_peak_mb, reset_gpu_stats, throughput_summary
 
 from block_level_learned_optimization.training_utils import CustomLRScheduler
@@ -158,6 +164,7 @@ def run_experiment(
             )
         target_keys = (
             *MODEL_KEYS,
+            "plan",
             "dataset",
             "seed",
             "steps",
@@ -330,12 +337,14 @@ def run_experiment(
         )
         results.append(
             {
+                "plan": config.get("plan", ""),
                 "dataset": name,
                 "seed": config["seed"],
                 "meta_training_seed": config.get("source_seed", config["seed"]),
                 "ablation_variant": config.get("ablation_variant", "base"),
                 "evaluation_split": config["evaluation_split"],
                 "evaluation_adaptation_updates": config["test_steps"] - 1,
+                "log_interval": config.get("log_interval"),
                 "share_transformer": share_transformer,
                 "embedding_size": config["embedding_size"],
                 "n_layers": config["n_layers"],
@@ -439,6 +448,9 @@ def main():
         "--summarize", type=Path, help="Collect completed runs under this directory"
     )
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--plan", choices=PAPER_PLANS, help="Named plan from paper_config.py"
+    )
     parser.add_argument("--separate", action="store_true")
     parser.add_argument("--datasets", nargs="+", choices=sorted(DATASET_CONFIGS))
     parser.add_argument("--seeds", nargs="+", type=int)
@@ -482,6 +494,7 @@ def main():
         except ValueError as error:
             parser.error(str(error))
         return
+    plan_settings = PAPER_PLANS.get(arguments.plan, {})
     variants = arguments.variants or (
         list(PAPER_VARIANTS) if arguments.sweep == "screen" else ["base"]
     )
@@ -525,12 +538,15 @@ def main():
         sweeping
         or arguments.variants
         or arguments.separate
+        or plan_settings.get("share_transformer") is False
         or size_override
         or tuning_values
     ):
         parser.error("Frozen transfer uses the checkpoint's optimiser settings")
 
-    settings = dict(PAPER_CONFIG)
+    settings = {**PAPER_CONFIG, **plan_settings}
+    if arguments.plan:
+        settings["plan"] = arguments.plan
     settings.update(
         {
             setting: getattr(arguments, setting)
@@ -602,8 +618,11 @@ def main():
         task_limit = run_settings.get("max_tasks", "all")
         description = (
             f"[{run_index}] {directory}: {run_settings['datasets']}, "
-            f"{run_settings['steps']} steps/task, task limit {task_limit}"
+            f"{run_settings['steps']} steps/task, task limit {task_limit}, "
+            f"log interval {configs[0]['log_interval']}"
         )
+        if arguments.plan:
+            description += f", plan {arguments.plan}"
         if arguments.transfer_from:
             print(f"{description}, frozen checkpoint {arguments.transfer_from}")
         else:
