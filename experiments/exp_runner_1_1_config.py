@@ -188,8 +188,10 @@ DATASET_CONFIGS = {
         "input_dim": 3,
         "input_size": 64,
         "num_labels": 200,
-        "n": 20,  # 10way head
-        "k": 20,  # 10 support images
+        # "n": 20,  # 10way head
+        # "k": 20,  # 10 support images
+        "n": 10,
+        "k": 5,
         "features_dim": 512,
         "inner_steps": 5,
         "lr": 1e-4,
@@ -207,8 +209,8 @@ DATASET_CONFIGS = {
         "input_dim": 3,
         "input_size": 64,
         "num_labels": 200,
-        "n": 20,  # 10way head
-        "k": 20,  # 10 support images
+        "n": 10,
+        "k": 5,
         "features_dim": 192,
         "inner_steps": 5,
         "lr": 1e-4,
