@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import random
+import shutil
 import sys
 import time
 from itertools import product
@@ -268,12 +269,30 @@ def run_experiment(
                 step_callback=profile.step,
             )
         task_profiles[name][task_id] = profile.result.summary()
+        task_order.append(
+            {"dataset": name, "task_id": task_id, "steps": weights_info["steps_run"]}
+        )
+        checkpoint_path = output_dir / "checkpoint.pth"
+        save_checkpoint(
+            checkpoint_path,
+            configs,
+            methods,
+            schedulers,
+            share_transformer,
+            task_order,
+        )
+        snapshot_directory = output_dir / "checkpoints"
+        snapshot_directory.mkdir(exist_ok=True)
+        snapshot_path = snapshot_directory / f"task{task_id}_{name}.pth"
+        temporary_snapshot = snapshot_path.with_suffix(".tmp")
+        # Copy instead of re-serializing so each snapshot avoids a second torch.save.
+        shutil.copyfile(checkpoint_path, temporary_snapshot)
+        temporary_snapshot.replace(snapshot_path)
         evaluation_context = {
             "phase": "online",
             "training_dataset": name,
             "training_task_id": task_id,
-            "outer_step": sum(task["steps"] for task in task_order)
-            + weights_info["steps_run"],
+            "outer_step": sum(task["steps"] for task in task_order),
             "evaluation_split": config["evaluation_split"],
         }
         online_accuracy[name][task_id] = {
@@ -283,9 +302,6 @@ def run_experiment(
             )
             for previous in range(task_id + 1)
         }
-        task_order.append(
-            {"dataset": name, "task_id": task_id, "steps": weights_info["steps_run"]}
-        )
         (output_dir / name / "online_accuracy.json").write_text(
             json.dumps(online_accuracy[name], indent=2)
         )

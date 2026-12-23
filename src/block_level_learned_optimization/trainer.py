@@ -78,6 +78,10 @@ _METRICS_PER_TENSOR_FIELDS = (
     "upd_abs_mean",
     "applied_abs_mean",
     "clamp_frac",
+    "grad_abs_mean",
+    "score_mean",
+    "weight_abs_mean",
+    "update_grad_cosine_sim",
 )
 
 _METRICS_LOOP_FIELDS = (
@@ -648,10 +652,29 @@ class PROPOSED:
                 applied_abs_mean = upd_abs_mean * self._init_std.get(name, 0.0)
                 clamp_limit = self._weight_clamp.get(name)
                 if clamp_limit is not None and name in model_params:
-                    w = model_params[name].data
-                    clamp_frac = (w.abs() >= clamp_limit - 1e-8).float().mean().item()
+                    weight = model_params[name].data
+                    clamp_frac = (
+                        (weight.abs() >= clamp_limit - 1e-8).float().mean().item()
+                    )
+                    weight_abs_mean = weight.abs().mean().item()
                 else:
                     clamp_frac = 0.0
+                    weight_abs_mean = ""
+                gradient = weights_info["grad"].get(name)
+                gradient_abs_mean = ""
+                update_grad_cosine_sim = ""
+                if gradient is not None:
+                    gradient_flat = gradient.reshape(-1)
+                    gradient_abs_mean = gradient_flat.abs().mean().item()
+                    update_norm = update.norm()
+                    gradient_norm = gradient_flat.norm()
+                    if update_norm > 0 and gradient_norm > 0:
+                        update_grad_cosine_sim = (
+                            torch.dot(update, gradient_flat)
+                            / (update_norm * gradient_norm)
+                        ).item()
+                score = weights_info["score"].get(name)
+                score_mean = score.mean().item() if score is not None else ""
                 per_tensor_rows.append(
                     {
                         "task_id": int(self.task),
@@ -660,6 +683,10 @@ class PROPOSED:
                         "upd_abs_mean": upd_abs_mean,
                         "applied_abs_mean": applied_abs_mean,
                         "clamp_frac": clamp_frac,
+                        "grad_abs_mean": gradient_abs_mean,
+                        "score_mean": score_mean,
+                        "weight_abs_mean": weight_abs_mean,
+                        "update_grad_cosine_sim": update_grad_cosine_sim,
                     }
                 )
 
@@ -1049,6 +1076,34 @@ class PROPOSED:
         weights_info["steps_run"] = step + 1
         return self, weights_info
 
+    @staticmethod
+    def _recompute_batchnorm_stats(model, support_inputs):
+        """Refresh eval-mode BatchNorm running stats using support images only."""
+        batchnorm_modules = [
+            module
+            for module in model.modules()
+            if isinstance(module, nn.modules.batchnorm._BatchNorm)
+            and module.track_running_stats
+            and not module.training
+        ]
+        if not batchnorm_modules or support_inputs.size(0) == 0:
+            return
+        saved_state = [
+            (module.training, module.momentum) for module in batchnorm_modules
+        ]
+        try:
+            for module in batchnorm_modules:
+                module.reset_running_stats()
+                # Exact stats from this single support pass instead of EMA with zeros/ones.
+                module.momentum = None
+                module.train()
+            with torch.no_grad():
+                model(support_inputs)
+        finally:
+            for module, (was_training, momentum) in zip(batchnorm_modules, saved_state):
+                module.training = was_training
+                module.momentum = momentum
+
     def adapt_and_evaluate(self, batch, task_id, device=None, print_output=False):
         if device is None:
             device = self._device
@@ -1093,6 +1148,7 @@ class PROPOSED:
         test_accuracy = []
         for step in range(self._test_steps):
             optimizer.zero_grad()
+            self._recompute_batchnorm_stats(eval_model, batch.x_sp)
             with torch.no_grad():
                 predictions = func_call(eval_model, None, batch.x_qr)
                 loss = self.criterion(predictions, batch.y_qr)
@@ -1116,6 +1172,7 @@ class PROPOSED:
             )
             if not (theta["model"] or theta["transformer"]):
                 continue
+            self._recompute_batchnorm_stats(eval_model, batch.x_sp)
             predictions = func_call(eval_model, updated_model_params, batch.x_sp)
             inner_loss = self.criterion(predictions, batch.y_sp)
             dummy_loss = self._task_loss(output_task, task_idx)

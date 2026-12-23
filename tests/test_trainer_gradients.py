@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -180,3 +182,110 @@ def test_paper_evaluation_keeps_the_learned_optimizer_frozen(monkeypatch):
         support_updates[-1].state_dict(), optimizer_state, rtol=0, atol=0
     )
     assert trainer.transformer_model.linear_blocks.weight.requires_grad
+
+
+class BatchNormClassifier(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.convolution = nn.Conv2d(3, 4, kernel_size=3, padding=1, bias=False)
+        self.batchnorm = nn.BatchNorm2d(4, track_running_stats=True, momentum=0.1)
+        self.dropout = nn.Dropout(p=0.5)
+        self.head = nn.Linear(4 * 4 * 4, 2, bias=False)
+        self.pred_with_transformer = ["convolution"]
+
+    def forward(self, inputs):
+        features = torch.relu(self.batchnorm(self.convolution(inputs)))
+        features = self.dropout(features)
+        return self.head(features.flatten(1))
+
+
+def test_evaluation_recomputes_batchnorm_stats_from_support_only(monkeypatch):
+    torch.manual_seed(11)
+    config = {**CONFIG, "query_eval_mode": True, "test_steps": 4}
+    model = BatchNormClassifier()
+    with torch.no_grad():
+        model.batchnorm.running_mean.fill_(1e20)
+        model.batchnorm.running_var.fill_(1e-20)
+        model.batchnorm.num_batches_tracked.fill_(99)
+    scope = summarize_train_scope(model, include_tokens=model.pred_with_transformer)
+    encoder = TaskEncoderGeneric(config)
+    encoder(torch.zeros(1, 3, 4, 4))
+    transformer = TransformerModel(config, scope, encoder)
+    trainer = PROPOSED(
+        model, transformer, nn.CrossEntropyLoss(), config, EpisodeSampler
+    )
+    original_mean = model.batchnorm.running_mean.clone()
+    original_variance = model.batchnorm.running_var.clone()
+    original_tracked = model.batchnorm.num_batches_tracked.clone()
+
+    support_inputs = torch.randn(6, 3, 4, 4)
+    support_labels = torch.arange(6) % 2
+    query_inputs = torch.randn(8, 3, 4, 4)
+    shifted_query_inputs = query_inputs * 5.0 + 100.0
+    query_labels = torch.arange(8) % 2
+
+    observed_stats = []
+    batchnorm_forward = nn.BatchNorm2d.forward
+
+    def record_batchnorm_state(module, inputs):
+        if not module.training:
+            observed_stats.append(
+                (
+                    module.running_mean.detach().clone(),
+                    module.running_var.detach().clone(),
+                    module.momentum,
+                    module.training,
+                )
+            )
+        return batchnorm_forward(module, inputs)
+
+    dropout_modes = []
+    dropout_forward = nn.Dropout.forward
+
+    def record_dropout_mode(module, inputs):
+        dropout_modes.append(module.training)
+        return dropout_forward(module, inputs)
+
+    monkeypatch.setattr(nn.BatchNorm2d, "forward", record_batchnorm_state)
+    monkeypatch.setattr(nn.Dropout, "forward", record_dropout_mode)
+
+    accuracies, losses = trainer.adapt_and_evaluate(
+        SimpleNamespace(
+            x_sp=support_inputs,
+            y_sp=support_labels,
+            x_qr=query_inputs,
+            y_qr=query_labels,
+        ),
+        task_id=0,
+    )
+    first_step_stats = observed_stats[0]
+    observed_stats.clear()
+    _, shifted_losses = trainer.adapt_and_evaluate(
+        SimpleNamespace(
+            x_sp=support_inputs,
+            y_sp=support_labels,
+            x_qr=shifted_query_inputs,
+            y_qr=query_labels,
+        ),
+        task_id=0,
+    )
+    shifted_step_stats = observed_stats[0]
+
+    assert len(accuracies) == len(losses) == 4
+    assert all(torch.isfinite(torch.tensor(losses)))
+    assert all(torch.isfinite(torch.tensor(shifted_losses)))
+    assert all(mode is False for mode in dropout_modes)
+    torch.testing.assert_close(first_step_stats[0], shifted_step_stats[0], rtol=0, atol=0)
+    torch.testing.assert_close(first_step_stats[1], shifted_step_stats[1], rtol=0, atol=0)
+    assert first_step_stats[2] == pytest.approx(0.1)
+    assert first_step_stats[3] is False
+    with torch.no_grad():
+        conv_output = model.convolution(support_inputs)
+        expected_mean = conv_output.mean(dim=(0, 2, 3))
+        expected_variance = conv_output.var(dim=(0, 2, 3), unbiased=True)
+    torch.testing.assert_close(first_step_stats[0], expected_mean)
+    torch.testing.assert_close(first_step_stats[1], expected_variance)
+    torch.testing.assert_close(model.batchnorm.running_mean, original_mean, rtol=0, atol=0)
+    torch.testing.assert_close(model.batchnorm.running_var, original_variance, rtol=0, atol=0)
+    assert torch.equal(model.batchnorm.num_batches_tracked, original_tracked)
+    assert model.batchnorm.training is True

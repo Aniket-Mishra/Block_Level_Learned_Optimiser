@@ -130,7 +130,14 @@ def test_completed_log_intervals_and_controller_events_survive_failure(tmp_path,
         trainer.fit(data, 0, save_dir=tmp_path, print_output=False)
     assert [row["step"] for row in read_rows(tmp_path, "metrics_steps.csv")] == ["2"]
     assert read_rows(tmp_path, "metrics_loop_steps.csv")[-1]["phase"] == "outer"
-    assert read_rows(tmp_path, "metrics_per_tensor.csv")
+    per_tensor_rows = read_rows(tmp_path, "metrics_per_tensor.csv")
+    assert per_tensor_rows
+    for row in per_tensor_rows:
+        assert float(row["grad_abs_mean"]) >= 0
+        assert 0 <= float(row["score_mean"]) <= 1
+        assert float(row["weight_abs_mean"]) >= 0
+        if row["update_grad_cosine_sim"] != "":
+            assert -1.0001 <= float(row["update_grad_cosine_sim"]) <= 1.0001
     assert [row["event"] for row in read_rows(tmp_path, "controller.csv")] == ["decay"]
 
 

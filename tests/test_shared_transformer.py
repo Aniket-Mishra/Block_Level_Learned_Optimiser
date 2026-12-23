@@ -339,7 +339,15 @@ def test_shared_and_separate_training_checkpoint_and_frozen_transfer(
                 ("start", "0"), ("end", "1"), ("start", "0"), ("end", "1"),
             ]
             assert all(sample["gpu_peak_scope"] == "run" for sample in resources)
-        assert list(directory.rglob("*.pth")) == [directory / "checkpoint.pth"]
+        expected_checkpoints = {
+            directory / "checkpoint.pth",
+            *(
+                directory / "checkpoints" / f"task{task_id}_{name}.pth"
+                for task_id in range(2)
+                for name in ("splitmnist", "cifar100")
+            ),
+        }
+        assert set(directory.rglob("*.pth")) == expected_checkpoints
         checkpoint = torch.load(directory / "checkpoint.pth", weights_only=True)
         with (directory / "splitmnist" / "evaluation_steps.csv").open(newline="") as source:
             curves = list(csv.DictReader(source))
@@ -456,3 +464,71 @@ def test_shared_and_separate_training_checkpoint_and_frozen_transfer(
             tmp_path / "invalid_transfer",
             transfer_from=tmp_path / "transfer" / "checkpoint.pth",
         )
+
+
+def test_checkpoint_is_saved_before_validation(tmp_path, monkeypatch):
+    def small_resnet(*, weights):
+        return nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Conv2d(3, 512, 1),
+            nn.BatchNorm2d(512), nn.Dropout(0.5), nn.Identity(),
+        )
+
+    def synthetic_data(config):
+        generator = torch.Generator().manual_seed(1)
+        inputs = torch.randn(
+            24,
+            config["input_dim"],
+            config["input_size"],
+            config["input_size"],
+            generator=generator,
+        )
+        labels = torch.arange(24) % config["n"]
+        tasks = [TensorDataset(inputs, labels)]
+        return tasks, tasks, [[0, 1]], 1
+
+    def fail_validation(*args, **kwargs):
+        raise FloatingPointError("simulated validation failure")
+
+    monkeypatch.setattr("models.task_encoder_models.models.resnet18", small_resnet)
+    monkeypatch.setattr(run_paper, "_load_data", synthetic_data)
+    monkeypatch.setattr(run_paper, "evaluate_task", fail_validation)
+    settings = {
+        **PAPER_CONFIG,
+        "embedding_size": 8,
+        "n_layers": 1,
+        "steps": 1,
+        "test_steps": 2,
+        "block_rows": 2,
+        "max_tasks": 1,
+    }
+    configs = [
+        {
+            **make_paper_config("splitmnist", settings, 0),
+            "device": "cpu",
+            "features_dim": 4,
+            "n": 2,
+            "k": 1,
+        }
+    ]
+    directory = tmp_path / "pre_val"
+    with pytest.raises(FloatingPointError, match="simulated validation failure"):
+        run_paper.run_experiment(configs, directory, share_transformer=True)
+
+    checkpoint_path = directory / "checkpoint.pth"
+    snapshot_path = directory / "checkpoints" / "task0_splitmnist.pth"
+    assert checkpoint_path.exists()
+    assert snapshot_path.exists()
+    checkpoint = torch.load(snapshot_path, weights_only=True)
+    assert checkpoint["task_order"] == [
+        {"dataset": "splitmnist", "task_id": 0, "steps": 1}
+    ]
+    assert checkpoint["models"]["splitmnist"]["task_id"] == 0
+    assert all(
+        torch.isfinite(value).all()
+        for value in checkpoint["models"]["splitmnist"]["state_dict"].values()
+    )
+    assert all(
+        torch.isfinite(value).all()
+        for value in checkpoint["transformers"]["shared"]["state_dict"].values()
+    )
+    assert not (directory / "splitmnist" / "online_accuracy.json").exists()
